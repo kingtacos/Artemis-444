@@ -1,0 +1,14 @@
+# Recommended Sunshine NVENC settings for Artemis-444
+# Merge into: C:\Program Files\Sunshine\config\sunshine.conf
+#
+# Notes:
+# - nvenc_preset = 6 + full_res two-pass + spatial-aq maximizes single-frame
+#   4:4:4 RGB tile fidelity while keeping RTX 30/40-series encode time ~1.5-2.5 ms.
+# - fec_percentage = 10 (down from 20) frees ~10% extra Wi-Fi headroom on clean 5 GHz LANs.
+# - nvenc_vbv_increase = 30 gives sudden camera pans extra instantaneous VBV budget.
+
+nvenc_preset = 6
+nvenc_twopass = full_res
+nvenc_spatial_aq = enabled
+fec_percentage = 10
+nvenc_vbv_increase = 30

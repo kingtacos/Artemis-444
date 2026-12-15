@@ -72,8 +72,11 @@ class FFmpegVideoDecoder : public IFFmpegVideoDecoder {
     VideoDecodeStats m_video_decode_stats_cache = {};
     // Open progress window start (steady clock). 0 = unset.
     std::chrono::steady_clock::time_point m_stats_window_start{};
+    std::chrono::steady_clock::time_point m_current_packet_arrival{};
     bool m_stats_window_started = false;
     uint64_t m_stats_window_bytes = 0;
+    uint64_t m_stats_window_net_reasm_us = 0;
+    uint64_t m_stats_window_dec_queue_us = 0;
 
     char* m_ffmpeg_buffer = nullptr;
   #if defined(PLATFORM_ANDROID)

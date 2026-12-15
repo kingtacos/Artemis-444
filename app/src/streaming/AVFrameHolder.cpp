@@ -12,6 +12,9 @@
 #include "FramePipelineTelemetry.hpp"
 #include "LowLatencyFrameSelection.hpp"
 #include "PresentDeadline.hpp"
+#if defined(PLATFORM_SWITCH) && defined(BOREALIS_USE_DEKO3D)
+#include "video/deko3d/HandheldFilter.hpp"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -140,6 +143,24 @@ void AVFrameQueue::configure(size_t queueLimit, int configuredStreamFps,
     resetLLFilterLocked();
 }
 
+void AVFrameQueue::setLowLatencyPacing(bool lowLatencyEnabled,
+                                        size_t queueLimit) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const size_t configuredDepth = std::max<size_t>(queueLimit, 1);
+    limit      = capacityFor(configuredDepth);
+    lowLatency = lowLatencyEnabled;
+    if (lowLatency) {
+        targetBufferedFrames = configuredDepth > 1
+            ? std::min<size_t>(configuredDepth - 1, 1) : 0;
+        resetLLFilterLocked();
+    } else {
+        targetBufferedFrames = configuredDepth > 1
+            ? std::min<size_t>(configuredDepth - 1, 2) : 0;
+        resetArrivalRateEstimatorLocked();
+        playoutResyncNeeded = true;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // push  (copy-ref variant)
 // ---------------------------------------------------------------------------
@@ -194,6 +215,7 @@ bool AVFrameQueue::push(AVFrame* item) {
         }
     }
 
+    m_frameReadyCv.notify_one();
     return true;
 }
 
@@ -211,7 +233,7 @@ bool AVFrameQueue::pushTransferred(AVFrame* item) {
 // ---------------------------------------------------------------------------
 
 AVFrame* AVFrameQueue::pop(bool* consumed) {
-    std::lock_guard<std::mutex> lock(m_mutex);
+    std::unique_lock<std::mutex> lock(m_mutex);
 
     pushesSincePop = 0;
 
@@ -220,6 +242,99 @@ AVFrame* AVFrameQueue::pop(bool* consumed) {
     }
 
     const auto now = std::chrono::steady_clock::now();
+
+#if defined(PLATFORM_SWITCH) && defined(BOREALIS_USE_DEKO3D)
+    // Zero-wait immediate release + true JIT Late-Latch (or VSync-OFF
+    // event-driven wakeup so swapInterval=0 never busy-spins on stale frames).
+    if (handheld::zeroWait || handheld::disableVsync) {
+        if (handheld::disableVsync) {
+            if (queue.empty()) {
+                m_frameReadyCv.wait_for(
+                    lock, std::chrono::milliseconds(42),
+                    [this] { return !queue.empty(); });
+            }
+        } else if (handheld::lateLatch) {
+            const float framePeriodMs =
+                (streamFps > 0) ? (1000.0f / static_cast<float>(streamFps))
+                                : 16.6667f;
+            const float gpuMs = handheld::timing.count
+                ? handheld::timing.p95 : 5.2f;
+            // With double-buffered swapchain, pop() runs right after VSync.
+            // Leave 3.0 ms safety margin above GPU p95 for HUD + present + jitter.
+            const float budgetMs =
+                std::clamp(framePeriodMs - (gpuMs + 3.0f), 0.0f, 9.5f);
+            if (budgetMs >= 0.5f) {
+                if (queue.empty()) {
+                    m_frameReadyCv.wait_for(
+                        lock,
+                        std::chrono::microseconds(
+                            static_cast<int64_t>(budgetMs * 1000.0f)),
+                        [this] { return !queue.empty(); });
+                } else if (queue.size() == 1) {
+                    // If the queued frame is an older carryover from the previous
+                    // VSync interval and the next decoded frame is due inside our
+                    // JIT window before GPU submit must start, wait for it so
+                    // 60 Hz clock drift cannot lock queue_ms at 10-16 ms.
+                    const float ageMs = static_cast<float>(
+                        std::chrono::duration_cast<std::chrono::microseconds>(
+                            now - queue.back().decodeDone).count()) / 1000.0f;
+                    const float expectedUntilNextMs =
+                        std::max(0.0f, framePeriodMs - ageMs);
+                    // Use a 2.0 ms hysteresis band below budgetMs so phases
+                    // hovering near the deadline never ping-pong undr/skip.
+                    const float snapThresholdMs =
+                        std::max(0.0f, budgetMs - 2.0f);
+                    if (ageMs >= 0.0f &&
+                        expectedUntilNextMs <= snapThresholdMs) {
+                        const float waitMs =
+                            std::min(budgetMs, expectedUntilNextMs + 1.5f);
+                        if (waitMs >= 0.5f) {
+                            const AVFrame* staleFrame = queue.back().frame;
+                            m_frameReadyCv.wait_for(
+                                lock,
+                                std::chrono::microseconds(
+                                    static_cast<int64_t>(waitMs * 1000.0f)),
+                                [this, staleFrame] {
+                                    return queue.size() > 1 ||
+                                           (!queue.empty() &&
+                                            queue.back().frame != staleFrame);
+                                });
+                        }
+                    }
+                }
+            }
+        }
+
+        if (queue.empty()) {
+            if (bufferFrame) {
+                fakeFrameUsedStat++;
+                emptyQueueStat++;
+            }
+            return bufferFrame;
+        }
+
+        while (queue.size() > 1) {
+            AVFrame* dropped = queue.front().frame;
+            queue.pop_front();
+            recycleFrame(freeQueue, dropped);
+            framesDroppedStat++;
+            pacingSkipStat++;
+        }
+
+        const auto selectedNow = std::chrono::steady_clock::now();
+        TimedFrame selected = queue.front();
+        queue.pop_front();
+        artemis::streaming::FramePipelineTelemetry::instance().noteFrameSelected(
+            selected.networkComplete, selected.decodeDone, selectedNow);
+        recycleFrame(freeQueue, bufferFrame);
+        bufferFrame = selected.frame;
+        localClockPacedFrameStat++;
+        if (consumed) {
+            *consumed = true;
+        }
+        return bufferFrame;
+    }
+#endif
 
     // ========================================================================
     // LOW-LATENCY PATH
@@ -529,6 +644,7 @@ void AVFrameQueue::cleanup() {
     freeTimedFrameDeque(queue);
     freeFrameQueue(freeQueue);
     freeQueue = {};
+    m_frameReadyCv.notify_all();
 }
 
 // ---------------------------------------------------------------------------
@@ -583,6 +699,7 @@ bool AVFrameQueue::pushTransferredLocked(AVFrame* item) {
         }
     }
 
+    m_frameReadyCv.notify_one();
     return true;
 }
 

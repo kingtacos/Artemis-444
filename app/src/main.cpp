@@ -45,9 +45,13 @@ unsigned int sceLibcHeapSize             = 24 * 1024 * 1024;
 #include "views/boolean_slider_cell.hpp"
 
 #include "DiscoverManager.hpp"
+#include "InputManager.hpp"
 #include "MoonlightSession.hpp"
 #include "Settings.hpp"
 #include "SwitchMoonlightSessionDecoderAndRenderProvider.hpp"
+#if defined(__SWITCH__) && defined(BOREALIS_USE_DEKO3D)
+#include "streaming/video/deko3d/HandheldFilter.hpp"
+#endif
 #if defined(__SWITCH__) && (defined(ENABLE_NETBIRD) || defined(ENABLE_WIREGUARD) || defined(ENABLE_TAILSCALE))
 #include "vpn/WireGuardManager.hpp"
 #endif
@@ -160,6 +164,24 @@ int main(int argc, char* argv[]) {
     brls::Application::setSwapInterval(1);
 #endif
 
+#ifdef __SWITCH__
+    std::string homeName = "Artemis-444";
+    {
+        std::error_code ec;
+        const auto newDir = Application::getPlatform()->getHomeDirectory("Artemis-444");
+        const auto legacyDir = Application::getPlatform()->getHomeDirectory("Artemis-Lanczos");
+        if (!std::filesystem::exists(std::filesystem::path(newDir) / "settings.json", ec) &&
+            std::filesystem::exists(std::filesystem::path(legacyDir) / "settings.json", ec)) {
+            homeName = "Artemis-Lanczos";
+        }
+    }
+    auto home = Application::getPlatform()->getHomeDirectory(homeName);
+    // Apply defaults before set_working_dir loads any saved choices.
+    Settings::instance().set_resolution(1440);
+    Settings::instance().set_bitrate(100000);
+    Settings::instance().set_rcas(false);
+    Settings::instance().set_rcas_strength(0.0f);
+#else
     auto home = Application::getPlatform()->getHomeDirectory("Artemis-Switch");
     {
         const auto legacy =
@@ -193,6 +215,7 @@ int main(int argc, char* argv[]) {
                 home = legacy;
         }
     }
+#endif
     Settings::instance().set_working_dir(home);
     Settings::instance().set_launch_path(argc > 0 ? argv[0] : "");
     brls::Logger::info("Working dir, {}", home);
@@ -288,6 +311,11 @@ int main(int argc, char* argv[]) {
 #if defined(__SWITCH__) && (defined(ENABLE_NETBIRD) || defined(ENABLE_WIREGUARD) || defined(ENABLE_TAILSCALE))
     // Never leave a tunnel or its worker threads running past the main loop.
     RemoteAccessManager::instance().stopActiveProvider();
+#endif
+
+#if defined(__SWITCH__) && defined(BOREALIS_USE_DEKO3D)
+    MoonlightInputManager::instance().stopFastPollThread();
+    handheld::shutdown();
 #endif
 
     // Exit

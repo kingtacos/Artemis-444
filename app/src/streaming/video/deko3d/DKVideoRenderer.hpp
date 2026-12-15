@@ -28,11 +28,14 @@ class DKVideoRenderer : public IVideoRenderer {
     void updateFrameMapping(AVFrame* frame);
     void updateFrameLayouts();
     void recordStaticCommands(AVFrame* frame);
+    bool bindCurrentTarget();
+    bool directDraw = false;
     [[nodiscard]] bool shouldUseUpscaling() const;
 #ifdef SUPPORT_UPSCALING
     [[nodiscard]] bool shouldUseDithering() const;
     [[nodiscard]] bool shouldUseRcas() const;
     [[nodiscard]] bool ensureUpscalingResources();
+    [[nodiscard]] bool ensureLanczosHResource(int height);
     void updateDitheringConstants();
     void updateRcasConstants();
     void releaseUpscalingResources();
@@ -63,12 +66,18 @@ class DKVideoRenderer : public IVideoRenderer {
 
     dk::UniqueCmdBuf cmdbuf;
     dk::UniqueCmdBuf updateCmdbuf;
-    CCmdMemRing<brls::FRAMEBUFFERS_COUNT> updateCmdMemRing;
+    CCmdMemRing<4> updateCmdMemRing;
 #ifdef SUPPORT_UPSCALING
     dk::UniqueCmdBuf presentCmdbuf;
     CCmdMemRing<brls::FRAMEBUFFERS_COUNT> presentCmdMemRing;
 #endif
+    dk::UniqueCmdBuf targetCmd;
+    CCmdMemRing<brls::FRAMEBUFFERS_COUNT> targetRing;
     DkCmdList cmdlist = 0;
+    DkCmdList directSepPass2Cmdlist = 0;
+    CMemPool::Handle passTimes;
+    bool filterRequested = false;
+    bool timingRequested = false;
 
     CShader vertexShader;
     CShader fragmentShader;
@@ -125,6 +134,12 @@ class DKVideoRenderer : public IVideoRenderer {
     dk::Image rcasTargetImage;
     dk::ImageDescriptor rcasTargetDesc;
     int rcasTextureId = -1;
+    CMemPool::Handle lanczosHTargetHandle;
+    dk::ImageLayout lanczosHTargetLayout;
+    dk::Image lanczosHTargetImage;
+    dk::ImageDescriptor lanczosHTargetDesc;
+    int lanczosHTextureId = -1;
+    int m_lanczos_h_height = 0;
     int m_source_target_width = 0;
     int m_source_target_height = 0;
     int m_upscaling_target_width = 0;
@@ -132,15 +147,27 @@ class DKVideoRenderer : public IVideoRenderer {
 #endif
     int m_color_space = -1;
     bool m_color_full = false;
+    bool m_frame_10bit = false;
+    bool m_frame_pq = false;
+    bool m_chroma_guide_requested = false;
+    bool m_linear_light_requested = true;
+    bool m_tiled444_requested = true;
     bool m_dithering_enabled = false;
     bool m_upscaling_enabled = false;
 #ifdef SUPPORT_UPSCALING
     bool m_rcas_enabled = false;
+    bool m_deband_enabled = false;
+    bool m_deblock_enabled = false;
+    bool m_handheld_sep_enabled = false;
+    bool m_direct_sep_enabled = false;
     bool m_dithering_requested = false;
     bool m_upscaling_requested = false;
     bool m_rcas_requested = false;
+    bool m_deband_requested = false;
+    bool m_deblock_requested = false;
     float m_dithering_strength = 3.0f;
     float m_rcas_strength = 0.2f;
+    uint32_t m_post_frame = 0;
 #endif
 
     // Cached Artemis presentation settings. These are deliberately primitive

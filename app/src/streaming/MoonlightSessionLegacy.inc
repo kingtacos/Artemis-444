@@ -52,16 +52,26 @@ MoonlightSession::MoonlightSession(const std::string& address, int app_id,
 }
 
 MoonlightSession::~MoonlightSession() {
-    if (m_video_decoder) {
-        delete m_video_decoder;
-    }
-
+    // Destroy video renderer FIRST so its dk::UniqueMemBlock wrappers release
+    // their nvMap references while AVNVTegraMap buffers are still alive.
+    // Then explicitly clean up video decoder & audio renderer (stop() clears
+    // m_active_session before LiStopConnection, which previously skipped the
+    // cleanup callbacks and leaked ~60 MB of Uncached NVDEC heap pages!).
     if (m_video_renderer) {
         delete m_video_renderer;
+        m_video_renderer = nullptr;
+    }
+
+    if (m_video_decoder) {
+        m_video_decoder->cleanup();
+        delete m_video_decoder;
+        m_video_decoder = nullptr;
     }
 
     if (m_audio_renderer) {
+        m_audio_renderer->cleanup();
         delete m_audio_renderer;
+        m_audio_renderer = nullptr;
     }
 
     m_active_session.store(nullptr, std::memory_order_release);
@@ -125,11 +135,13 @@ void MoonlightSession::connection_terminated(int error_code) {
 void MoonlightSession::connection_log_message(const char* format, ...) {
     va_list arglist;
     va_start(arglist, format);
-    int size = vsnprintf(NULL, 0, format, arglist);
-    char buffer[size];
-    vsnprintf(buffer, size, format, arglist);
+    char buffer[512];
+    vsnprintf(buffer, sizeof(buffer), format, arglist);
     va_end(arglist);
 
+#if defined(PLATFORM_SWITCH) && defined(BOREALIS_USE_DEKO3D)
+    handheld::telemetry.logEvent(LiGetMillis(), buffer);
+#endif
     brls::Logger::info(fmt::runtime(std::string(buffer)));
 }
 
@@ -304,6 +316,9 @@ void MoonlightSession::start(ServerCallback<bool> callback, bool is_sunshine) {
             artemis::stream::AdvancedStreamOptionsStore::instance().get();
         m_config.packetSize =
             artemis::stream::resolveStreamPacketSize(advanced);
+#if defined(PLATFORM_SWITCH) && defined(BOREALIS_USE_DEKO3D)
+        handheld::streamPacketSize = m_config.packetSize;
+#endif
     }
     m_config.streamingRemotely = STREAM_CFG_AUTO;
     m_config.bitrate = Settings::instance().bitrate();
@@ -318,7 +333,8 @@ void MoonlightSession::start(ServerCallback<bool> callback, bool is_sunshine) {
     case H265:
         m_config.supportedVideoFormats = artemis::stream::supportedVideoFormats(
             artemis::stream::StreamVideoCodec::H265,
-            Settings::instance().request_hdr());
+            Settings::instance().request_hdr() ||
+                Settings::instance().handheld_hevc_10bit());
         break;
     case AV1:
         m_config.supportedVideoFormats = artemis::stream::supportedVideoFormats(

@@ -1,0 +1,25 @@
+; Validated quiet-fan handheld sys-clk profile for Nintendo Switch Mariko (V2 / Lite / OLED)
+; Merge into: /config/sys-clk/config.ini on your Switch SD card.
+;
+; Replace <YOUR_FORWARDER_TITLE_ID> with the 16-hex Title ID of your Home Screen
+; forwarder (or 010000000000100D if launching through a title override).
+;
+; Measured on Mariko OLED streaming 2560x1440 -> 1280x720 @ 60 fps, 10-bit 4:4:4 RGB, 140 Mbps:
+;   - 918 MHz CPU  : rock-solid at 140 Mbps with 0 frame drops (612 MHz drops at 140M; 714 MHz stretches on 125M+ bursts)
+;   - 153 MHz GPU  : ~1.8-2.0 ms single-pass GPU render (76 MHz misses 60 fps; 153 MHz is already at minimum GPU voltage)
+;   - 1331 MHz MEM : lowest valid Mariko handheld DRAM clock above 204 MHz in upstream sys-clk
+;   - NVDEC DFS    : managed automatically in-app (cruises cool at 537-652 MHz, avoids 979 MHz VDD_CORE fan cliff)
+;
+; Note: Build Home Screen forwarders with 3 cores (default), NOT 4 cores, so Core 3
+; remains dedicated to HOS bsdsockets / Wi-Fi packet processing.
+
+[<YOUR_FORWARDER_TITLE_ID>]
+handheld_cpu=918
+handheld_gpu=153
+handheld_mem=1331
+handheld_charging_cpu=1020
+handheld_charging_gpu=153
+handheld_charging_mem=1331
+docked_cpu=1020
+docked_gpu=307
+docked_mem=1331

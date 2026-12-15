@@ -12,9 +12,12 @@
 #include "../features/input/ControllerBattery.hpp"
 #include "../features/input/StickDeadzone.hpp"
 #include "../features/input/ControllerSessionReset.hpp"
+#include <atomic>
 #include <borealis.hpp>
 #include <chrono>
+#include <mutex>
 #include <optional>
+#include <thread>
 #include <vector>
 
 // Moonlight ready gamepad
@@ -55,6 +58,7 @@ struct RumbleValues {
 class MoonlightInputManager : public Singleton<MoonlightInputManager> {
   public:
     MoonlightInputManager();
+    ~MoonlightInputManager();
     void dropInput();
     // Forgets everything the previous stream told the host, so a new session
     // re-announces its pads instead of assuming the host still knows them.
@@ -68,7 +72,12 @@ class MoonlightInputManager : public Singleton<MoonlightInputManager> {
     void handleRumbleTriggers(unsigned short controller, unsigned short lowFreqMotor, unsigned short highFreqMotor);
     void updateTouchScreenPanDelta(brls::PanGestureStatus panStatus);
     void reloadButtonMappingLayout();
-    void setInputEnabled(bool enabled) { inputEnabled = enabled; }
+    void setInputEnabled(bool enabled) {
+        inputEnabled = enabled;
+        if (!enabled) {
+            m_fastPollActive.store(false, std::memory_order_release);
+        }
+    }
     static void leftMouseClick();
     static void rightMouseClick();
     static bool sendKeyboardShortcut(const std::vector<short>& keys);
@@ -113,4 +122,15 @@ class MoonlightInputManager : public Singleton<MoonlightInputManager> {
 
     GamepadState getControllerState(int controllerNum, bool specialKey);
     void handleControllers(bool specialKey);
+
+    std::mutex m_controllerMutex;
+    std::atomic<bool> m_fastPollActive{false};
+    std::atomic<bool> m_fastPollStop{false};
+    std::atomic<int> m_fastPollControllers{0};
+    std::thread m_fastPollThread;
+    void startFastPollThread();
+    void fastPollLoop();
+
+  public:
+    void stopFastPollThread();
 };

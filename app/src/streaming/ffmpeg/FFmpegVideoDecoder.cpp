@@ -5,6 +5,9 @@
 #include "Settings.hpp"
 #include "borealis.hpp"
 #include "MoonlightSession.hpp"
+#if defined(PLATFORM_SWITCH) && defined(BOREALIS_USE_DEKO3D)
+#include "../video/deko3d/HandheldFilter.hpp"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -33,7 +36,7 @@ extern "C" {
 //#else
 //#define DECODER_BUFFER_SIZE 92 * 1024 * 2
 //#endif
-#define DECODER_BUFFER_SIZE (1024 * 1024)
+#define DECODER_BUFFER_SIZE (4 * 1024 * 1024)
 
 FFmpegVideoDecoder::FFmpegVideoDecoder() {
 //    AVBufferRef* deviceRef = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_MEDIACODEC);
@@ -43,7 +46,9 @@ FFmpegVideoDecoder::FFmpegVideoDecoder() {
 //    av_hwdevice_ctx_init(deviceRef);
 }
 
-FFmpegVideoDecoder::~FFmpegVideoDecoder() = default;
+FFmpegVideoDecoder::~FFmpegVideoDecoder() {
+    cleanup();
+}
 
 void ffmpegLog(void* ptr, int level, const char* fmt, va_list vargs) {
     std::string message;
@@ -815,7 +820,24 @@ int FFmpegVideoDecoder::submit_decode_unit(PDECODE_UNIT decode_unit) {
             memset(m_ffmpeg_buffer + length, 0, AV_INPUT_BUFFER_PADDING_SIZE);
         }
 
-        m_video_decode_stats_progress.current_reassembly_time += LiGetMillis() - (decode_unit->receiveTimeUs / 1000);
+        const uint64_t nowUs = LiGetMicroseconds();
+        m_video_decode_stats_progress.current_reassembly_time += (nowUs / 1000) - (decode_unit->receiveTimeUs / 1000);
+        if (decode_unit->enqueueTimeUs >= decode_unit->receiveTimeUs) {
+            const uint64_t netUs = decode_unit->enqueueTimeUs - decode_unit->receiveTimeUs;
+            m_stats_window_net_reasm_us += netUs;
+#if defined(PLATFORM_SWITCH) && defined(BOREALIS_USE_DEKO3D)
+            handheld::atomicMaxFloat(handheld::netReasmMaxMs,
+                                     static_cast<float>(netUs) / 1000.0f);
+#endif
+        }
+        if (nowUs >= decode_unit->enqueueTimeUs) {
+            m_stats_window_dec_queue_us +=
+                nowUs - decode_unit->enqueueTimeUs;
+        }
+#if defined(PLATFORM_SWITCH) && defined(BOREALIS_USE_DEKO3D)
+        handheld::atomicMaxU32(handheld::maxFrameKB,
+                               static_cast<uint32_t>(decode_unit->fullLength) / 1024u);
+#endif
         m_frames_in++;
 
         const auto before_decode = clock::now();
@@ -824,6 +846,7 @@ int FFmpegVideoDecoder::submit_decode_unit(PDECODE_UNIT decode_unit) {
             brls::Logger::error("FFmpeg: Big buffer to decode...");
         }
 
+        m_current_packet_arrival = packetArrival;
         const int decoded_frames = decode(m_ffmpeg_buffer, length);
         if (decoded_frames >= 0) {
             if (decoded_frames == 0) {
@@ -840,9 +863,6 @@ int FFmpegVideoDecoder::submit_decode_unit(PDECODE_UNIT decode_unit) {
             // Accumulate microseconds for precision; averages convert to ms.
             m_video_decode_stats_progress.current_decode_time +=
                 static_cast<uint32_t>(std::max(0.0, decodeMs) * 1000.0);
-
-            artemis::streaming::FramePipelineTelemetry::instance()
-                .noteDecodedFrame(packetArrival, after_decode);
 
             // Also count the frame-to-frame delay if the decoder is delaying
             // frames until a subsequent frame is submitted.
@@ -900,6 +920,20 @@ int FFmpegVideoDecoder::submit_decode_unit(PDECODE_UNIT decode_unit) {
                               (float)m_video_decode_stats_cache
                                   .current_received_frames
                         : 0.0f;
+#if defined(PLATFORM_SWITCH) && defined(BOREALIS_USE_DEKO3D)
+                if (m_video_decode_stats_cache.current_received_frames) {
+                    const float denom =
+                        static_cast<float>(m_video_decode_stats_cache.current_received_frames) * 1000.0f;
+                    handheld::netReasmMs.store(
+                        static_cast<float>(m_stats_window_net_reasm_us) / denom,
+                        std::memory_order_relaxed);
+                    handheld::decQueueMs.store(
+                        static_cast<float>(m_stats_window_dec_queue_us) / denom,
+                        std::memory_order_relaxed);
+                }
+#endif
+                m_stats_window_net_reasm_us = 0;
+                m_stats_window_dec_queue_us = 0;
                 // current_decode_time is microseconds in this window.
                 m_video_decode_stats_cache.current_decoding_time =
                     m_video_decode_stats_cache.current_decoded_frames
@@ -964,18 +998,29 @@ int FFmpegVideoDecoder::submit_decode_unit(PDECODE_UNIT decode_unit) {
 
         }
         else {
-            if (MoonlightSession::activeSession() != nullptr)
-                MoonlightSession::activeSession()->restart();
+            // Never call MoonlightSession::restart() synchronously from
+            // VideoDecoderThread: LiStopConnection() joins decoderThread and
+            // self-deadlocks the app. Flush and request an IDR frame instead.
+#if defined(PLATFORM_SWITCH) && defined(BOREALIS_USE_DEKO3D)
+            handheld::decodeErrors.fetch_add(1, std::memory_order_relaxed);
+#endif
+            if (m_decoder_context != nullptr) {
+                avcodec_flush_buffers(m_decoder_context);
+            }
+            return DR_NEED_IDR;
         }
     } else {
         brls::Logger::error("FFmpeg: Big buffer to decode... 2");
+        return DR_NEED_IDR;
     }
     return DR_OK;
 }
 
 int FFmpegVideoDecoder::capabilities() const {
-#if defined(__SWITCH__)
-    return CAPABILITY_SLICES_PER_FRAME(4);
+#if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
+    return CAPABILITY_SLICES_PER_FRAME(1) |
+           CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC |
+           CAPABILITY_REFERENCE_FRAME_INVALIDATION_AVC;
 #else
     return CAPABILITY_SLICES_PER_FRAME(4) | CAPABILITY_DIRECT_SUBMIT;
 #endif
@@ -1043,6 +1088,10 @@ int FFmpegVideoDecoder::drain_frames() {
         if (!frame) {
             continue;
         }
+
+        artemis::streaming::FramePipelineTelemetry::instance()
+            .noteDecodedFrame(m_current_packet_arrival,
+                              std::chrono::steady_clock::now());
 
         if (m_use_zero_copy_holder) {
             AVFrameHolder::instance().pushTransferred(frame);

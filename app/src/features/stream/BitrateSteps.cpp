@@ -20,9 +20,9 @@ BitrateSliderRange bitrateSliderRange() {
 #if defined(__PSV__)
     return {500, 20000};
 #elif defined(PLATFORM_SWITCH)
-    return {500, 100000};
+    return {500, 200000};
 #else
-    return {500, 150000};
+    return {500, 200000};
 #endif
 }
 

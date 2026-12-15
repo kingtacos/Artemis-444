@@ -1,0 +1,215 @@
+diff --git a/src/PlatformStuff.c b/src/PlatformStuff.c
+index 037ef1a..2549a59 100644
+--- a/src/PlatformStuff.c
++++ b/src/PlatformStuff.c
+@@ -4,7 +4,7 @@
+ #include <pthread.h>
+ #include <psp2/kernel/processmgr.h>
+ #endif
+-#if defined(__SWITCH__)
++#if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
+ #include <switch.h>
+ #endif
+ 
+@@ -23,7 +23,7 @@ static int activeMutexes = 0;
+ static int activeEvents = 0;
+ static int activeCondVars = 0;
+ 
+-#if defined(__SWITCH__)
++#if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
+ static int countAllowedCores(u64 affinityMask) {
+     int count = 0;
+ 
+@@ -72,21 +72,27 @@ static void applySwitchThreadHints(const char* name) {
+     }
+ 
+     int targetOrdinal = 0;
++    s32 targetPriority = -1;
+     if (strncmp(name, "VideoDec", 8) == 0) {
+         targetOrdinal = allowedCoreCount - 1;
++        targetPriority = 0x28;
+     }
+     else if (strncmp(name, "VideoRecv", 9) == 0) {
+         targetOrdinal = allowedCoreCount >= 3 ? 1 : 0;
++        targetPriority = 0x28;
+     }
+     else if (strncmp(name, "AudioDec", 8) == 0) {
+         targetOrdinal = allowedCoreCount >= 2 ? allowedCoreCount - 2 : allowedCoreCount - 1;
++        targetPriority = 0x2C;
+     }
+     else if (strncmp(name, "AudioRecv", 9) == 0) {
+         targetOrdinal = 0;
++        targetPriority = 0x2C;
+     }
+     else if (strncmp(name, "ControlRecv", 11) == 0 ||
+              strncmp(name, "InputSend", 9) == 0) {
+         targetOrdinal = allowedCoreCount >= 3 ? 1 : 0;
++        targetPriority = 0x2C;
+     }
+     else if (strncmp(name, "VideoPing", 9) == 0 ||
+              strncmp(name, "AudioPing", 9) == 0 ||
+@@ -105,6 +111,9 @@ static void applySwitchThreadHints(const char* name) {
+     if (targetCore >= 0 && targetCore != preferredCore) {
+         svcSetThreadCoreMask(CUR_THREAD_HANDLE, targetCore, (u32)affinityMask);
+     }
++    if (targetPriority >= 0) {
++        svcSetThreadPriority(CUR_THREAD_HANDLE, targetPriority);
++    }
+ }
+ #endif
+ 
+@@ -177,7 +186,7 @@ void* ThreadProc(void* context) {
+     pthread_setname_np(ctx->name);
+ #endif
+ 
+-#if defined(__SWITCH__)
++#if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
+     applySwitchThreadHints(ctx->name);
+ #endif
+ 
+diff --git a/src/VideoStream.c b/src/VideoStream.c
+index 402b056..07de37b 100644
+--- a/src/VideoStream.c
++++ b/src/VideoStream.c
+@@ -20,6 +20,20 @@ static bool receivedDataFromPeer;
+ static uint64_t firstDataTimeMs;
+ static bool receivedFullFrame;
+ 
++#if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
++#define SWITCH_BSD_BATCH_FLAG 0x40000000
++#define SWITCH_BSD_BATCH_BUF_SIZE 65536
++static volatile int g_switchBatchActive = 0;
++static volatile uint64_t g_switchBatchCalls = 0;
++static volatile uint64_t g_switchBatchPkts = 0;
++
++void LiGetSwitchBatchStats(int* active, uint64_t* calls, uint64_t* pkts) {
++    if (active) *active = g_switchBatchActive;
++    if (calls) *calls = g_switchBatchCalls;
++    if (pkts) *pkts = g_switchBatchPkts;
++}
++#endif
++
+ // We can't request an IDR frame until the depacketizer knows
+ // that a packet was lost. This timeout bounds the time that
+ // the RTP queue will wait for missing/reordered packets.
+@@ -121,6 +135,28 @@ static void VideoReceiveThreadProc(void* context) {
+         encryptedBuffer = NULL;
+     }
+ 
++#if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
++    unsigned char* batchBuf = NULL;
++    int batchOff = 0;
++    int batchLen = 0;
++    g_switchBatchActive = 0;
++    g_switchBatchCalls = 0;
++    g_switchBatchPkts = 0;
++    if (!useSelect) {
++        char probeBuf[16];
++        errno = 0;
++        ssize_t probeRet = recv(rtpSocket, probeBuf, sizeof(probeBuf),
++                                SWITCH_BSD_BATCH_FLAG | MSG_DONTWAIT);
++        if (probeRet < 0 && errno == EINVAL) {
++            batchBuf = (unsigned char*)malloc(SWITCH_BSD_BATCH_BUF_SIZE);
++            if (batchBuf != NULL) {
++                g_switchBatchActive = 1;
++                Limelog("Video Receive: Switch bsdsockets packed-batch fast path ACTIVE\n");
++            }
++        }
++    }
++#endif
++
+     waitingForVideoMs = 0;
+     while (!PltIsThreadInterrupted(&receiveThread)) {
+         PRTP_PACKET packet;
+@@ -134,10 +170,73 @@ static void VideoReceiveThreadProc(void* context) {
+             }
+         }
+ 
+-        err = recvUdpSocket(rtpSocket,
+-                            encrypted ? encryptedBuffer : buffer,
+-                            receiveSize,
+-                            useSelect);
++#if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
++        if (batchBuf != NULL) {
++            if (batchOff >= batchLen) {
++                ssize_t n;
++                do {
++                    n = recv(rtpSocket, (char*)batchBuf, SWITCH_BSD_BATCH_BUF_SIZE,
++                             SWITCH_BSD_BATCH_FLAG);
++                } while (n < 0 && LastSocketError() == ECONNREFUSED);
++
++                if (n < 0) {
++                    int sockErr = LastSocketError();
++                    if (sockErr == EWOULDBLOCK || sockErr == EAGAIN ||
++                        sockErr == EINTR || sockErr == ETIMEDOUT) {
++                        err = 0;
++                    }
++                    else {
++                        err = -1;
++                    }
++                }
++                else if (n == 0) {
++                    err = 0;
++                }
++                else {
++                    batchOff = 0;
++                    batchLen = (int)n;
++                    g_switchBatchCalls++;
++                    err = 1;
++                }
++            }
++            else {
++                err = 1;
++            }
++
++            if (err > 0) {
++                if (batchOff + 2 > batchLen) {
++                    batchOff = batchLen;
++                    err = 0;
++                }
++                else {
++                    uint16_t pktLen = (uint16_t)batchBuf[batchOff] |
++                                      ((uint16_t)batchBuf[batchOff + 1] << 8);
++                    batchOff += 2;
++                    if (batchOff + (int)pktLen > batchLen) {
++                        batchOff = batchLen;
++                        err = 0;
++                    }
++                    else {
++                        int copyLen = (int)pktLen <= receiveSize ? (int)pktLen : receiveSize;
++                        if (copyLen > 0) {
++                            memcpy(encrypted ? encryptedBuffer : buffer,
++                                   batchBuf + batchOff, (size_t)copyLen);
++                        }
++                        batchOff += (int)pktLen;
++                        err = copyLen;
++                        g_switchBatchPkts++;
++                    }
++                }
++            }
++        }
++        else
++#endif
++        {
++            err = recvUdpSocket(rtpSocket,
++                                encrypted ? encryptedBuffer : buffer,
++                                receiveSize,
++                                useSelect);
++        }
+         if (err < 0) {
+             Limelog("Video Receive: recvUdpSocket() failed: %d\n", (int)LastSocketError());
+             ListenerCallbacks.connectionTerminated(LastSocketFail());
+@@ -239,6 +338,13 @@ static void VideoReceiveThreadProc(void* context) {
+         free(buffer);
+     }
+ 
++#if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
++    if (batchBuf != NULL) {
++        free(batchBuf);
++        g_switchBatchActive = 0;
++    }
++#endif
++
+     if (encryptedBuffer != NULL) {
+         free(encryptedBuffer);
+     }

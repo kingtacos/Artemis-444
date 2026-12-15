@@ -1,6 +1,7 @@
 #if defined(PLATFORM_SWITCH) && defined(BOREALIS_USE_DEKO3D)
 
 #include "ArtemisDKVideoRenderer.hpp"
+#include "HandheldFilter.hpp"
 #include "../../../video/VideoScale.hpp"
 #include "../../../video/VideoScaleStore.hpp"
 #include "../../../features/stream/AdvancedStreamOptionsStore.hpp"
@@ -56,9 +57,10 @@ bool nearlyEqual(float a, float b) {
 
 void populateColorTransform(Transformation& transform,
                             AVColorSpace colorSpace,
-                            bool colorFull) {
-    const glm::vec3 colorOffset = gl_color_offset(colorFull);
-    const glm::mat3 colorMatrix = gl_color_matrix(colorSpace, colorFull);
+                            bool colorFull,
+                            bool is10Bit) {
+    const glm::vec3 colorOffset = gl_color_offset(colorFull, is10Bit);
+    const glm::mat3 colorMatrix = gl_color_matrix(colorSpace, colorFull, is10Bit);
 
     transform = {};
     transform.yuvmat_col0[0] = colorMatrix[0][0];
@@ -109,6 +111,55 @@ class ArtemisDKVideoRenderer::Impl {
 public:
     LegacyDKVideoRenderer legacy;
 
+    struct PendingRead {
+        AVFrame* frame = nullptr;
+        dk::Fence fence{};
+        void retire() {
+            if (!frame) return;
+            fence.wait();
+            av_frame_free(&frame);
+        }
+    };
+    std::array<PendingRead, 2> reads{};
+    unsigned slot = 0;
+
+    ~Impl() {
+        // Wait GPU idle and release all dk::UniqueMemBlock frameMappings BEFORE
+        // releasing cloned AVFrames so nvMapClose drops refcount to 0 cleanly
+        // and restores Cached memory attributes on every NVDEC heap page.
+        if (legacy.m_is_initialized) {
+            legacy.queue.waitIdle();
+            legacy.frameMappings.clear();
+            legacy.currentMappingIndex = -1;
+        }
+        for (auto& read : reads) {
+            if (read.frame) {
+                av_frame_free(&read.frame);
+            }
+        }
+    }
+
+    // With strict sync off, keep at most one previous source surface in
+    // flight alongside this draw. No additional playback queue is introduced.
+    void protectFrame(AVFrame* frame) {
+        if (!legacy.m_is_initialized) return;
+        auto& read = reads[slot];
+        read.retire();
+        read.frame = av_frame_clone(frame);
+        if (!read.frame) {
+            legacy.queue.waitIdle();
+            return;
+        }
+        // GPU only reads the NVDEC surface; flush=false avoids flushing Maxwell's
+        // entire L2 cache to DRAM right before NanoVG/present on every frame.
+        legacy.queue.signalFence(read.fence, false);
+        if (handheld::strictSync) {
+            legacy.queue.flush();
+            read.retire();
+        }
+        slot = (slot + 1) % reads.size();
+    }
+
     bool customPathActive = false;
     int cachedFrameWidth = -1;
     int cachedFrameHeight = -1;
@@ -116,6 +167,9 @@ public:
     int cachedScreenHeight = -1;
     int cachedColorSpace = -1;
     bool cachedColorFull = false;
+    bool cachedFrame10Bit = false;
+    bool cachedFramePQ = false;
+    bool cachedChromaGuide = false;
     ScaleMode cachedScaleMode = ScaleMode::Fill;
     float cachedZoom = 1.0f;
     float cachedPanX = 0.0f;
@@ -138,7 +192,9 @@ public:
             return true;
         const bool keepPostProcess = Settings::instance().upscaling() ||
                                      Settings::instance().dithering() ||
-                                     Settings::instance().rcas();
+                                     Settings::instance().rcas() ||
+                                     handheld::deband ||
+                                     handheld::deblock;
         // Upscaling still needs the legacy filtered path.
         if (keepPostProcess)
             return false;
@@ -170,6 +226,9 @@ public:
                cachedScreenHeight != height ||
                cachedColorSpace != static_cast<int>(colorSpace) ||
                cachedColorFull != colorFull ||
+               cachedFrame10Bit != isFrame10Bit(frame) ||
+               cachedFramePQ != isFramePQ(frame) ||
+               cachedChromaGuide != handheld::chromaGuide ||
                cachedScaleMode != scaleMode ||
                !nearlyEqual(cachedZoom, zoomPan.zoom) ||
                !nearlyEqual(cachedPanX, zoomPan.panX) ||
@@ -179,14 +238,17 @@ public:
     }
 
     void prepareLegacyFrameState(int width, int height, AVFrame* frame) {
+        const bool is10Bit = isFrame10Bit(frame);
         const bool frameSizeChanged =
             legacy.m_frame_width != frame->width ||
-            legacy.m_frame_height != frame->height;
+            legacy.m_frame_height != frame->height ||
+            legacy.m_frame_10bit != is10Bit;
 
         if (frameSizeChanged) {
             legacy.queue.waitIdle();
             legacy.m_frame_width = frame->width;
             legacy.m_frame_height = frame->height;
+            legacy.m_frame_10bit = is10Bit;
             legacy.frameMappings.clear();
             legacy.currentMappingIndex = -1;
             legacy.updateFrameLayouts();
@@ -228,19 +290,21 @@ public:
             return false;
 
         Transformation transform{};
-        populateColorTransform(transform, colorSpace, colorFull);
+        populateColorTransform(transform, colorSpace, colorFull, isFrame10Bit(frame));
         populateUvTransform(transform, geometry.source, logicalWidth, logicalHeight);
         populateRotation(transform, rotation);
+        transform.orientation[2] = handheld::chromaGuide ? 1.0f : 0.0f;
+        transform.orientation[3] = isFramePQ(frame) ? 1.0f : 0.0f;
+        handheld::is10Bit = isFrame10Bit(frame);
+        handheld::isPQ = isFramePQ(frame);
 
-        dk::ImageView colorTarget{*framebuffer};
-        dk::ImageView depthTarget{*depthBuffer};
         dk::RasterizerState rasterizerState;
         dk::DepthStencilState depthStencilState;
         dk::ColorState colorState;
         dk::ColorWriteState colorWriteState;
 
         legacy.cmdbuf.clear();
-        legacy.cmdbuf.bindRenderTargets(&colorTarget, &depthTarget);
+        // Target bound dynamically for each acquired image.
         legacy.cmdbuf.bindRasterizerState(rasterizerState);
         legacy.cmdbuf.bindDepthStencilState(
             depthStencilState.setDepthTestEnable(false)
@@ -308,7 +372,9 @@ public:
         // legacy post-process path so FSR/SGSR/NIS still run.
         const bool keepPostProcess = Settings::instance().upscaling() ||
                                      Settings::instance().dithering() ||
-                                     Settings::instance().rcas();
+                                     Settings::instance().rcas() ||
+                                     handheld::deband ||
+                                     handheld::deblock;
         legacy.m_dithering_enabled = keepPostProcess && Settings::instance().dithering();
         legacy.m_upscaling_enabled = keepPostProcess && Settings::instance().upscaling();
 #ifdef SUPPORT_UPSCALING
@@ -321,6 +387,9 @@ public:
         cachedScreenHeight = height;
         cachedColorSpace = static_cast<int>(colorSpace);
         cachedColorFull = colorFull;
+        cachedFrame10Bit = isFrame10Bit(frame);
+        cachedFramePQ = isFramePQ(frame);
+        cachedChromaGuide = handheld::chromaGuide;
         cachedScaleMode = scaleMode;
         cachedZoom = zoomPan.zoom;
         cachedPanX = zoomPan.panX;
@@ -349,9 +418,9 @@ public:
         const uint64_t elapsed =
             now - legacy.m_video_render_stats_cache.measurement_start_timestamp;
         legacy.m_video_render_stats_cache.rendered_fps =
-            elapsed && legacy.m_video_render_stats_cache.rendered_frames > 1
+            elapsed && legacy.m_video_render_stats_cache.rendered_frames > 0
                 ? static_cast<float>(
-                      legacy.m_video_render_stats_cache.rendered_frames - 1) /
+                      legacy.m_video_render_stats_cache.rendered_frames) /
                       (static_cast<float>(elapsed) / 1000.0f)
                 : 0.0f;
         legacy.m_video_render_stats_cache.rendering_time =
@@ -405,7 +474,7 @@ public:
         }
 
         legacy.updateFrameMapping(frame);
-        if (legacy.cmdlist != 0)
+        if (legacy.cmdlist != 0 && legacy.bindCurrentTarget())
             legacy.queue.submitCommands(legacy.cmdlist);
 
         updateDirectRenderStats(beforeRender);
@@ -445,15 +514,22 @@ void ArtemisDKVideoRenderer::draw(NVGcontext* vg, int width, int height,
     artemis::video::DisplayCoordinateMapper::instance().update(
         width, height, mappingPlan, rotation);
 
-    if (!impl->wantsCustomPresentation(scaleMode, zoomPan, forceFullRange,
+    // Always use the same command path for an A/B comparison at 3:2.
+    if (handheld::eligible(frame->width, frame->height, width, height,
+                           static_cast<int>(rotation), zoomPan.zoom) ||
+        !impl->wantsCustomPresentation(scaleMode, zoomPan, forceFullRange,
                                        rotation)) {
         impl->restoreLegacyCommands(width, height, frame);
         impl->legacy.draw(vg, width, height, frame, imageFormat);
+        impl->protectFrame(frame);
         return;
     }
 
+    handheld::active = false;
+    handheld::timing = {};
     impl->drawCustom(vg, width, height, frame, imageFormat, scaleMode,
                      zoomPan, forceFullRange, rotation);
+    impl->protectFrame(frame);
 }
 
 VideoRenderStats* ArtemisDKVideoRenderer::video_render_stats() {

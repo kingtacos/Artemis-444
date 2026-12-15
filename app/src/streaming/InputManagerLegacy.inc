@@ -190,6 +190,7 @@ void MoonlightInputManager::sendRelativeMouseMove(brls::Point offset) {
 }
 
 void MoonlightInputManager::reloadButtonMappingLayout() {
+    std::lock_guard<std::mutex> lock(m_controllerMutex);
     KeyMappingLayout layout = (*Settings::instance().get_mapping_laouts())
         [Settings::instance().get_current_mapping_layout()];
     for (int i = 0; i < _BUTTON_MAX; i++) {
@@ -295,6 +296,9 @@ void MoonlightInputManager::stopAllRumble() {
 }
 
 void MoonlightInputManager::resetForNewSession() {
+    m_fastPollActive.store(false, std::memory_order_release);
+    m_fastPollControllers.store(0, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(m_controllerMutex);
     // The manager outlives every stream, so anything remembered here is state
     // the new host has never been told about.
     lastControllerCount = artemis::input::announcedCountForNewSession();
@@ -325,6 +329,7 @@ void MoonlightInputManager::resetForNewSession() {
 }
 
 void MoonlightInputManager::dropInput() {
+    m_fastPollActive.store(false, std::memory_order_release);
     if (inputDropped)
         return;
 
@@ -333,6 +338,7 @@ void MoonlightInputManager::dropInput() {
     // StreamingView::terminate().
     stopAllRumble();
 
+    std::lock_guard<std::mutex> lock(m_controllerMutex);
     desktopMouseRemainder = {0, 0};
     desktopScrollRemainder = {0, 0};
     pendingHorizontalScroll = 0;
@@ -532,6 +538,7 @@ void MoonlightInputManager::handleControllerBattery(int slot, uint64_t nowMs) {
 }
 
 void MoonlightInputManager::handleControllers(bool specialKey) {
+    std::lock_guard<std::mutex> lock(m_controllerMutex);
     const int reportedControllers = brls::Application::getPlatform()
                                         ->getInputManager()
                                         ->getControllersConnectedCount();
@@ -610,10 +617,12 @@ void MoonlightInputManager::handleControllers(bool specialKey) {
         controllersCount);
 
     lastControllerCount = controllersCount;
+    m_fastPollControllers.store(controllersCount, std::memory_order_release);
 }
 
 void MoonlightInputManager::handleInput(bool ignoreTouch) {
     inputDropped = false;
+    startFastPollThread();
     static brls::ControllerState rawController;
     static brls::ControllerState controller;
     static brls::RawMouseState mouse;
@@ -636,6 +645,8 @@ void MoonlightInputManager::handleInput(bool ignoreTouch) {
     bool specialKey = !ignoreTouch && trackpadMode && states.size() == 1;
 
     handleControllers(specialKey);
+    m_fastPollActive.store(inputEnabled && !inputDropped && !specialKey,
+                           std::memory_order_release);
 
     float stickScrolling = 0;
     if (specialKey) {

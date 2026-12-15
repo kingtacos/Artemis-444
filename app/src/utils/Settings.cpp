@@ -1,5 +1,8 @@
 #include "Settings.hpp"
 #include "../features/i18n/AppLocalePreference.hpp"
+#if defined(PLATFORM_SWITCH) && defined(BOREALIS_USE_DEKO3D)
+#include "../streaming/video/deko3d/HandheldFilter.hpp"
+#endif
 #include <jansson.h>
 #include <algorithm>
 #include <cstring>
@@ -447,6 +450,18 @@ void Settings::load() {
             if (json_t* low_latency_pacing = json_object_get(settings, "low_latency_pacing")) {
                 m_low_latency_pacing = json_typeof(low_latency_pacing) == JSON_TRUE;
             }
+            if (json_t* v = json_object_get(settings, "handheld_lanczos")) {
+                m_handheld_lanczos = json_typeof(v) == JSON_TRUE;
+            }
+            if (json_t* v = json_object_get(settings, "handheld_hevc_10bit")) {
+                m_handheld_hevc_10bit = json_typeof(v) == JSON_TRUE;
+            }
+            if (json_t* v = json_object_get(settings, "handheld_nvdec_boost")) {
+                m_handheld_nvdec_boost = json_typeof(v) == JSON_TRUE;
+            }
+            if (json_t* v = json_object_get(settings, "handheld_hud")) {
+                m_handheld_hud = json_typeof(v) == JSON_TRUE;
+            }
 
             if (json_t* hw_decoding = json_object_get(settings, "use_hw_decoding")) {
                 m_use_hw_decoding = json_typeof(hw_decoding) == JSON_TRUE;
@@ -827,6 +842,23 @@ void Settings::load() {
     // next launch. This only runs when at least one duplicate was merged.
     if (removedDuplicateHosts)
         save();
+
+#if defined(PLATFORM_SWITCH) && defined(BOREALIS_USE_DEKO3D)
+    handheld::enabled       = m_handheld_lanczos;
+    handheld::hevc10Bit     = m_handheld_hevc_10bit;
+    handheld::nvdecMaxClock = m_handheld_nvdec_boost;
+    handheld::hud           = m_handheld_hud;
+    // Always-on low-latency / quality pipeline defaults; obsolete filters disabled.
+    handheld::deband        = false;
+    handheld::deblock       = false;
+    handheld::chromaGuide   = true;
+    handheld::zeroWait      = true;
+    handheld::lateLatch     = true;
+    handheld::disableVsync  = false;
+    handheld::fastInput     = true;
+    handheld::strictSync    = false;
+    handheld::netDebug      = false;
+#endif
 }
 
 void Settings::save() {
@@ -885,6 +917,10 @@ void Settings::save() {
             json_object_set_new(settings, "decoder_threads", json_integer(m_decoder_threads));
             json_object_set_new(settings, "frames_queue_size", json_integer(m_frames_queue_size));
             json_object_set_new(settings, "low_latency_pacing", m_low_latency_pacing ? json_true() : json_false());
+            json_object_set_new(settings, "handheld_lanczos", m_handheld_lanczos ? json_true() : json_false());
+            json_object_set_new(settings, "handheld_hevc_10bit", m_handheld_hevc_10bit ? json_true() : json_false());
+            json_object_set_new(settings, "handheld_nvdec_boost", m_handheld_nvdec_boost ? json_true() : json_false());
+            json_object_set_new(settings, "handheld_hud", m_handheld_hud ? json_true() : json_false());
             json_object_set_new(settings, "enable_hdr", m_enable_hdr ? json_true() : json_false());
             json_object_set_new(settings, "enable_upscaling", upscaling() ? json_true() : json_false());
             json_object_set_new(settings, "upscaling_mode", json_integer(upscaling_mode()));

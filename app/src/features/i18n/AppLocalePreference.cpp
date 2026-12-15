@@ -48,7 +48,7 @@ std::vector<std::string> settings_path_candidates() {
     std::vector<std::string> paths;
 
 #ifdef __SWITCH__
-    paths.emplace_back("sdmc:/switch/Artemis-Switch/settings.json");
+    paths.emplace_back("sdmc:/switch/Artemis-Lanczos/settings.json");
     paths.emplace_back("sdmc:/switch/Moonlight-Switch/settings.json");
 #else
     if (const char* home = std::getenv("HOME")) {

@@ -326,6 +326,15 @@ class Settings : public Singleton<Settings> {
     void set_low_latency_pacing(bool value) { m_low_latency_pacing = value; }
     [[nodiscard]] bool low_latency_pacing() const { return m_low_latency_pacing; }
 
+    void set_handheld_lanczos(bool value) { m_handheld_lanczos = value; }
+    [[nodiscard]] bool handheld_lanczos() const { return m_handheld_lanczos; }
+    void set_handheld_hevc_10bit(bool value) { m_handheld_hevc_10bit = value; }
+    [[nodiscard]] bool handheld_hevc_10bit() const { return m_handheld_hevc_10bit; }
+    void set_handheld_nvdec_boost(bool value) { m_handheld_nvdec_boost = value; }
+    [[nodiscard]] bool handheld_nvdec_boost() const { return m_handheld_nvdec_boost; }
+    void set_handheld_hud(bool value) { m_handheld_hud = value; }
+    [[nodiscard]] bool handheld_hud() const { return m_handheld_hud; }
+
     void set_sops(bool sops) { m_sops = sops; }
     [[nodiscard]] bool sops() const { return m_sops; }
 
@@ -610,12 +619,16 @@ class Settings : public Singleton<Settings> {
     UpscalingMode m_upscaling_mode = UPSCALING_OFF;
     bool m_enable_dithering = false;
     int m_dithering_strength = 3;
-    bool m_enable_rcas = true;
+    bool m_enable_rcas = false;
     int m_rcas_strength = 20;
     bool m_click_by_tap = false;
     int m_decoder_threads = 4;
-    int m_frames_queue_size = 3;
-    bool m_low_latency_pacing = false;
+    int m_frames_queue_size = 1;
+    bool m_low_latency_pacing = true;
+    bool m_handheld_lanczos = true;
+    bool m_handheld_hevc_10bit = true;
+    bool m_handheld_nvdec_boost = true;
+    bool m_handheld_hud = false;
     bool m_sops = false;
     bool m_play_audio = false;
     bool m_wireguard_enabled = false;

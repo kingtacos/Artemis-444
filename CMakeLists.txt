@@ -8,7 +8,8 @@ set(ARTEMIS_BOREALIS_PATCHES
     ${CMAKE_CURRENT_SOURCE_DIR}/patches/borealis-split-swap-ab-xy.patch
     ${CMAKE_CURRENT_SOURCE_DIR}/patches/borealis-clear-vibration-zero.patch
     ${CMAKE_CURRENT_SOURCE_DIR}/patches/borealis-docked-native-1080.patch
-    ${CMAKE_CURRENT_SOURCE_DIR}/patches/borealis-bsd-session-pool.patch)
+    ${CMAKE_CURRENT_SOURCE_DIR}/patches/borealis-bsd-session-pool.patch
+    ${CMAKE_CURRENT_SOURCE_DIR}/patches/borealis-double-buffer.patch)
 
 # The source submodule stays pinned and clean. Apply Artemis Borealis patches to
 # a build-directory copy, just like the common-C protocol patch.
@@ -182,6 +183,9 @@ set(PSN_TITLE_ID  "MNTL00000")
 set(PSN_VERSION  "01.00")
 set(PROJECT_AUTHOR "antoinebou12")
 set(PROJECT_DISPLAY_NAME "Artemis Switch")
+if (PLATFORM_SWITCH)
+    set(PROJECT_DISPLAY_NAME "Artemis 444")
+endif()
 set(PROJECT_ICON ${CMAKE_CURRENT_SOURCE_DIR}/resources/img/moonlight_icon.jpg)
 set(PROJECT_RESOURCES ${CMAKE_CURRENT_SOURCE_DIR}/resources)
 

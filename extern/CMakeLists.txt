@@ -13,7 +13,8 @@ set(ARTEMIS_COMMON_C_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/moonlight-common-c")
 set(ARTEMIS_COMMON_C_PATCHED "${CMAKE_CURRENT_BINARY_DIR}/moonlight-common-c-patched")
 set(ARTEMIS_COMMON_C_PATCHES
     "${CMAKE_CURRENT_SOURCE_DIR}/../patches/moonlight-common-c-apollo-server-command.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../patches/moonlight-common-c-loopback-private.patch")
+    "${CMAKE_CURRENT_SOURCE_DIR}/../patches/moonlight-common-c-loopback-private.patch"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../patches/moonlight-common-c-switch-batch-recv.patch")
 
 # Keep the pinned dependency pristine. Artemis patches are applied only to a
 # build-directory copy and are re-checked on every configure.

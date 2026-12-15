@@ -89,6 +89,10 @@ class OptionsTab : public brls::Box {
     BRLS_BIND(brls::DetailCell, optionsControllers, "options_controllers");
     BRLS_BIND(brls::Header, hostIntegrationHeader, "host_integration_header");
     BRLS_BIND(brls::DetailCell, optionsClipboard, "options_clipboard");
+    BRLS_BIND(brls::BooleanCell, handheldFilter, "handheld_filter");
+    BRLS_BIND(brls::BooleanCell, handheldHevc10Bit, "handheld_hevc_10bit");
+    BRLS_BIND(brls::BooleanCell, handheldNvdecBoost, "handheld_nvdec_boost");
+    BRLS_BIND(brls::BooleanCell, handheldLatency, "handheld_latency");
     BRLS_BIND(brls::BooleanCell, optionsLowLatencyPacing, "options_low_latency_pacing");
     BRLS_BIND(brls::BooleanCell, optionsFullRange, "options_full_range");
     BRLS_BIND(brls::BooleanCell, optionsVolumeAmp, "options_volume_amp");

@@ -3,6 +3,7 @@
 #include "Singleton.hpp"
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <deque>
 #include <functional>
 #include <optional>
@@ -42,6 +43,7 @@ public:
     void configure(size_t queueLimit, int streamFps,
                    bool transferOwnershipEnabled,
                    bool lowLatency = false);
+    void setLowLatencyPacing(bool lowLatencyEnabled, size_t queueLimit);
 
     static size_t capacityFor(size_t configuredQueueSize);
 
@@ -89,9 +91,10 @@ private:
     void resetLLFilterLocked();
 
     // ---- Queue storage (both paths share this deque) ----
-    std::deque<TimedFrame> queue;
-    std::queue<AVFrame*>   freeQueue;
-    AVFrame*               bufferFrame = nullptr;
+    std::deque<TimedFrame>  queue;
+    std::queue<AVFrame*>    freeQueue;
+    AVFrame*                bufferFrame = nullptr;
+    std::condition_variable m_frameReadyCv;
 
     // ---- Configuration ----
     size_t limit               = 0;
@@ -172,6 +175,10 @@ class AVFrameHolder : public Singleton<AVFrameHolder> {
         m_frame_queue.configure(Settings::instance().frames_queue_size(),
                                 streamFps, transferOwnership,
                                 Settings::instance().low_latency_pacing());
+    }
+
+    void setLowLatencyPacing(bool enabled) {
+        m_frame_queue.setLowLatencyPacing(enabled, Settings::instance().frames_queue_size());
     }
 
     void cleanup() {

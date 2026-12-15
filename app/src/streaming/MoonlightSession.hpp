@@ -26,6 +26,7 @@ class MoonlightSession {
     // Process exit / app restart: stop Limelight and sync-cancel the host app.
     void stopForApplicationExit();
     void set_address(const std::string& address) { m_address = address; }
+    const std::string& address() const { return m_address; }
     void setApolloLaunchOptions(APOLLO_LAUNCH_OPTIONS options) {
         m_apollo_launch_options = std::move(options);
     }

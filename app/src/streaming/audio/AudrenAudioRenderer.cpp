@@ -158,16 +158,16 @@ void AudrenAudioRenderer::cleanup() {
         m_downmix_buffer = nullptr;
     }
 
-    if (mempool_ptr) {
-        free(mempool_ptr);
-        mempool_ptr = nullptr;
-    }
-
     if (m_inited_driver) {
         m_inited_driver = false;
         audrvVoiceStop(&m_driver, 0);
         audrvClose(&m_driver);
         audrenExit();
+    }
+
+    if (mempool_ptr) {
+        free(mempool_ptr);
+        mempool_ptr = nullptr;
     }
 
     brls::Logger::info("Audren: Cleanup done!");

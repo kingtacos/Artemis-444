@@ -1,3 +1,6 @@
+#if defined(PLATFORM_SWITCH) && defined(BOREALIS_USE_DEKO3D)
+#include "streaming/video/deko3d/HandheldFilter.hpp"
+#endif
 //
 //  streaming_view.cpp
 //  Moonlight
@@ -153,6 +156,11 @@ StreamingView::StreamingView(const Host& host, const AppInfo& app) : host(host),
     // HOMEBREW exit / language restart: cancel host before ThreadPool dies.
     windowShouldCloseSubscription =
         Application::getWindowShouldCloseEvent()->subscribe([this] {
+            MoonlightInputManager::instance().stopFastPollThread();
+#if defined(PLATFORM_SWITCH) && defined(BOREALIS_USE_DEKO3D)
+            handheld::applyNvdecBoost(false);
+            handheld::telemetry.stop();
+#endif
             if (terminated || !session)
                 return;
             terminated = true;
@@ -165,6 +173,11 @@ StreamingView::StreamingView(const Host& host, const AppInfo& app) : host(host),
     // was told so this session re-announces its pads, which is what makes
     // rumble, motion and battery work on the second stream of a run.
     MoonlightInputManager::instance().resetForNewSession();
+
+#if defined(PLATFORM_SWITCH) && defined(BOREALIS_USE_DEKO3D)
+    handheld::applyNvdecBoost(handheld::nvdecMaxClock);
+    Application::setSwapInterval(handheld::disableVsync ? 0 : 1);
+#endif
 
 #if ARTEMIS_CLEAR_RUMBLE_ON_STREAM_START
     // Clear any rumble left from wireless pads connected before launch.
@@ -409,6 +422,10 @@ void StreamingView::onFocusGained() {
     scrollTouchRecognizer->forceReset();
 }
 
+#if defined(PLATFORM_SWITCH) && defined(BOREALIS_USE_DEKO3D)
+extern "C" void LiGetSwitchBatchStats(int* active, uint64_t* calls, uint64_t* pkts);
+#endif
+
 void StreamingView::onFocusLost() {
     Box::onFocusLost();
 
@@ -490,6 +507,234 @@ void StreamingView::draw(NVGcontext* vg, float x, float y, float width,
 #endif
     }
 
+#if defined(PLATFORM_SWITCH) && defined(BOREALIS_USE_DEKO3D)
+    if (session->is_active()) {
+        const auto stats = session->session_stats();
+        const auto& video = stats->video_decode_stats;
+        const auto& render = stats->video_render_stats;
+        const auto& holder = AVFrameHolder::instance();
+        const bool isPoor = session->connection_status_is_poor();
+
+        if (handheld::nvdecMaxClock) {
+            handheld::updateNvdecDfs(video.current_decoding_time, LiGetMillis());
+        }
+
+        static const void* s_lastSession = nullptr;
+        static uint64_t s_sessionStartMs = 0;
+        static uint64_t s_lastPollMs = 0;
+        static uint64_t s_lastDrops = 0;
+        static uint64_t s_dropsPerSec = 0;
+        static uint32_t s_poorTrips = 0;
+        static bool s_wasPoor = false;
+        static uint32_t s_rtt = 0, s_rttVar = 0;
+        static bool s_haveRtt = false;
+        static bool s_haveLink = false, s_isWifi = true;
+        static uint32_t s_bars = 0;
+        static int s_rcvBufKB = 0;
+        static bool s_isAppMode = true;
+        static bool s_telemetryActive = false;
+
+        const uint64_t nowMs = LiGetMillis();
+        if (s_lastSession != session) {
+            s_lastSession = session;
+            s_sessionStartMs = nowMs;
+            s_lastPollMs = 0;
+            s_lastDrops = 0;
+            s_dropsPerSec = 0;
+            s_poorTrips = 0;
+            s_wasPoor = false;
+            s_haveRtt = false;
+            s_haveLink = false;
+            handheld::readNetEnv(s_rcvBufKB, s_isAppMode);
+            handheld::netReasmMs.store(0.0f, std::memory_order_relaxed);
+            handheld::netReasmMaxMs.store(0.0f, std::memory_order_relaxed);
+            handheld::decQueueMs.store(0.0f, std::memory_order_relaxed);
+            handheld::maxFrameKB.store(0, std::memory_order_relaxed);
+            handheld::decodeErrors.store(0, std::memory_order_relaxed);
+            handheld::telemetry.stop();
+            s_telemetryActive = false;
+        }
+        if (handheld::netDebug && !s_telemetryActive) {
+            handheld::telemetry.start(session->address(), nowMs);
+            s_telemetryActive = true;
+        } else if (!handheld::netDebug && s_telemetryActive) {
+            handheld::telemetry.stop();
+            s_telemetryActive = false;
+        }
+
+        if (isPoor && !s_wasPoor) {
+            s_poorTrips++;
+        }
+        s_wasPoor = isPoor;
+
+        const uint64_t totalFrames =
+            static_cast<uint64_t>(video.total_received_frames) +
+            static_cast<uint64_t>(video.network_dropped_frames);
+        const double dropPct = totalFrames > 0
+            ? (100.0 * static_cast<double>(video.network_dropped_frames) /
+               static_cast<double>(totalFrames))
+            : 0.0;
+        const double targetMbps = Settings::instance().bitrate() / 1000.0;
+        const int pendQ = LiGetPendingVideoFrames();
+        const float netMs = handheld::netReasmMs.load(std::memory_order_relaxed);
+        const float decQMs = handheld::decQueueMs.load(std::memory_order_relaxed);
+        const uint32_t decErrs = handheld::decodeErrors.load(std::memory_order_relaxed);
+
+        if (s_lastPollMs == 0 || nowMs - s_lastPollMs >= 1000) {
+            if (s_lastPollMs != 0 && video.network_dropped_frames >= s_lastDrops) {
+                s_dropsPerSec = video.network_dropped_frames - s_lastDrops;
+            } else {
+                s_dropsPerSec = 0;
+            }
+            s_lastDrops = video.network_dropped_frames;
+            s_haveRtt = LiGetEstimatedRttInfo(&s_rtt, &s_rttVar);
+            s_haveLink = handheld::readLinkInfo(s_isWifi, s_bars);
+            s_lastPollMs = nowMs;
+
+            if (s_telemetryActive) {
+                const float netMaxMs =
+                    handheld::netReasmMaxMs.exchange(0.0f, std::memory_order_relaxed);
+                const uint32_t maxFrmKB =
+                    handheld::maxFrameKB.exchange(0, std::memory_order_relaxed);
+                const double tSec = (nowMs >= s_sessionStartMs)
+                    ? static_cast<double>(nowMs - s_sessionStartMs) / 1000.0
+                    : 0.0;
+                const auto& gpu = handheld::timing;
+                const auto row = fmt::format(
+                    "ROW,{:.1f},{},{},{:.0f},{:.1f},{},{},{},"
+                    "{:.1f},{:.1f},{:.1f},{:.1f},{},{},{:.2f},"
+                    "{:.1f},{:.1f},{:.1f},{},{},{:.2f},{},{},"
+                    "{:.2f},{:.2f},{:.1f},{:.1f},{},{},{},{},{},{},{}\n",
+                    tSec, isPoor ? 1 : 0, s_poorTrips,
+                    targetMbps, video.current_video_mbps,
+                    s_haveRtt ? static_cast<int>(s_rtt) : -1,
+                    s_haveRtt ? static_cast<int>(s_rttVar) : -1,
+                    s_haveLink ? (s_isWifi ? static_cast<int>(s_bars) : 9) : -1,
+                    video.current_host_fps, video.current_received_fps,
+                    video.current_decoded_fps, render.rendered_fps,
+                    video.network_dropped_frames, s_dropsPerSec, dropPct,
+                    netMs, netMaxMs, decQMs, pendQ, maxFrmKB,
+                    video.current_decoding_time, handheld::nvdecClockMHz, decErrs,
+                    gpu.mean, gpu.p95,
+                    video.current_queue_wait_ms, video.current_client_pipeline_ms,
+                    holder.getFrameQueueSize(),
+                    holder.getFrameQueueOverflowDropStat(),
+                    holder.getFakeFrameStat(),
+                    holder.getFrameDropStat(),
+                    s_rcvBufKB, handheld::streamPacketSize,
+                    s_isAppMode ? "App" : "Apl");
+                handheld::telemetry.logRow(row);
+            }
+        }
+
+        if (handheld::hud && !draw_stats) {
+            const auto& gpu = handheld::timing;
+            std::string fxTags;
+            if (Settings::instance().rcas() && Settings::instance().rcas_strength() > 0.0f) {
+                fxTags += fmt::format(" +RCAS{:.0f}", Settings::instance().rcas_strength() * 100.0f);
+            }
+            const auto text = fmt::format(
+                "{}{}{}   {:.0f} fps   {:.1f} Mbps\n"
+                "GPU pass   {}{}\n"
+                "Decode {:.1f}   Queue {:.1f}   Client {:.1f} ms",
+                handheld::active
+                    ? (handheld::is1440p
+                        ? (handheld::tiled444 ? "4:4:4 RGB" : "Lin-L3 2x")
+                        : "Lin-L3 1080p")
+                    : "Bilinear",
+                handheld::is10Bit ? (handheld::isPQ ? " 10b-PQ" : " 10b") : " 8b",
+                fxTags,
+                render.rendered_fps, video.current_video_mbps,
+                gpu.count ? fmt::format("{:.2f} avg   {:.2f} p95 ms", gpu.mean, gpu.p95)
+                          : std::string("waiting"),
+                handheld::nvdecClockMHz ? fmt::format("   NVDEC {}M", handheld::nvdecClockMHz)
+                                        : std::string(""),
+                video.current_decoding_time, video.current_queue_wait_ms,
+                video.current_client_pipeline_ms);
+            nvgSave(vg);
+            nvgBeginPath(vg);
+            nvgRoundedRect(vg, x+14, y+14, 585, 92, 10);
+            nvgFillColor(vg, nvgRGBA(9,17,28,220));
+            nvgFill(vg);
+            nvgFontFaceId(vg, Application::getFont(FONT_REGULAR));
+            nvgFontSize(vg, 18);
+            nvgTextLineHeight(vg, 1.2f);
+            nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_TOP);
+            nvgFillColor(vg, nvgRGB(219,247,239));
+            nvgTextBox(vg, x+28, y+24, 557, text.c_str(), nullptr);
+            nvgRestore(vg);
+        }
+
+        if (handheld::netDebug && !draw_stats) {
+            const std::string linkStr = s_haveLink
+                ? (s_isWifi ? fmt::format("Wi-Fi {}/3", s_bars) : std::string("Eth"))
+                : std::string("Link ?");
+            const std::string rttStr = s_haveRtt
+                ? fmt::format("RTT {}+/-{}ms", s_rtt, s_rttVar)
+                : std::string("RTT ?");
+
+            int batchActive = 0;
+            uint64_t batchCalls = 0, batchPkts = 0;
+            LiGetSwitchBatchStats(&batchActive, &batchCalls, &batchPkts);
+            static uint64_t s_prevBatchCalls = 0, s_prevBatchPkts = 0;
+            static float s_batchAvg = 0.0f;
+            if (batchActive && batchCalls >= s_prevBatchCalls + 16) {
+                const uint64_t dc = batchCalls - s_prevBatchCalls;
+                const uint64_t dp = batchPkts >= s_prevBatchPkts ? (batchPkts - s_prevBatchPkts) : 0;
+                s_batchAvg = static_cast<float>(dp) / static_cast<float>(dc);
+                s_prevBatchCalls = batchCalls;
+                s_prevBatchPkts = batchPkts;
+            } else if (batchActive && s_prevBatchCalls == 0 && batchCalls > 0) {
+                s_batchAvg = static_cast<float>(batchPkts) / static_cast<float>(batchCalls);
+                s_prevBatchCalls = batchCalls;
+                s_prevBatchPkts = batchPkts;
+            } else if (!batchActive) {
+                s_prevBatchCalls = 0;
+                s_prevBatchPkts = 0;
+                s_batchAvg = 0.0f;
+            }
+            const std::string batchStr = batchActive
+                ? fmt::format("Batch {:.1f}x", s_batchAvg)
+                : std::string("Batch OFF");
+
+            const auto netText = fmt::format(
+                "NET {} (poor:{})   {}   {}\n"
+                "Rate {:.1f}/{:.0f}M   Rx {:.1f} / Host {:.1f} fps\n"
+                "Drops {} ({:.2f}%, +{}/s)   Net {:.1f}  DecQ {:.1f} ms\n"
+                "RcvBuf {}KB({})   Pkt {}B   {}   PendQ {}\n"
+                "Q {}   Ovfl {}   Undr {}   Skip {}   DecErr {}",
+                isPoor ? "POOR" : "OK", s_poorTrips, rttStr, linkStr,
+                video.current_video_mbps, targetMbps,
+                video.current_received_fps, video.current_host_fps,
+                video.network_dropped_frames, dropPct, s_dropsPerSec,
+                netMs, decQMs,
+                s_rcvBufKB, s_isAppMode ? "App" : "Apl",
+                handheld::streamPacketSize, batchStr, pendQ,
+                holder.getFrameQueueSize(),
+                holder.getFrameQueueOverflowDropStat(),
+                holder.getFakeFrameStat(),
+                holder.getFrameDropStat(),
+                decErrs);
+
+            const float boxW = 545.0f;
+            const float boxH = 136.0f;
+            const float boxX = x + width - boxW - 14.0f;
+            const float boxY = y + 14.0f;
+            nvgSave(vg);
+            nvgBeginPath(vg);
+            nvgRoundedRect(vg, boxX, boxY, boxW, boxH, 10);
+            nvgFillColor(vg, isPoor ? nvgRGBA(72, 16, 16, 232) : nvgRGBA(9, 17, 28, 220));
+            nvgFill(vg);
+            nvgFontFaceId(vg, Application::getFont(FONT_REGULAR));
+            nvgFontSize(vg, 18);
+            nvgTextLineHeight(vg, 1.2f);
+            nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_TOP);
+            nvgFillColor(vg, isPoor ? nvgRGB(255, 220, 210) : nvgRGB(219, 247, 239));
+            nvgTextBox(vg, boxX + 14.0f, boxY + 10.0f, boxW - 28.0f, netText.c_str(), nullptr);
+            nvgRestore(vg);
+        }
+    }
+#endif
     if (draw_stats) {
         auto stats = session->session_stats();
 
@@ -654,8 +899,14 @@ void StreamingView::terminate(bool terminateApp) {
     // the Applications list is not left with a stuck blockInputs token.
     MoonlightInputManager::instance().setInputEnabled(false);
     MoonlightInputManager::instance().dropInput();
+    MoonlightInputManager::instance().stopFastPollThread();
     releaseInputBlock();
     clearControllerRumble();
+#if defined(PLATFORM_SWITCH) && defined(BOREALIS_USE_DEKO3D)
+    handheld::applyNvdecBoost(false);
+    handheld::telemetry.stop();
+    Application::setSwapInterval(1);
+#endif
     if (loader)
         loader->setHidden(true);
 
@@ -962,7 +1213,12 @@ StreamingView::~StreamingView() {
     releaseInputBlock();
     // Covers the destroy paths that never run terminate(), so motors do not
     // keep buzzing after the stream is gone.
+    MoonlightInputManager::instance().stopFastPollThread();
     clearControllerRumble();
+#if defined(PLATFORM_SWITCH) && defined(BOREALIS_USE_DEKO3D)
+    handheld::applyNvdecBoost(false);
+    handheld::telemetry.stop();
+#endif
     restoreGlobalSettingsIfNeeded();
     if (session) {
         // Prefer pending teardown choice; otherwise force host cancel on

@@ -73,7 +73,7 @@ std::string NetBirdManager::config_path() const {
                "netbird.conf";
     }
 #if defined(__SWITCH__)
-    return "sdmc:/switch/Artemis-Switch/netbird.conf";
+    return "sdmc:/switch/Artemis-Lanczos/netbird.conf";
 #else
     return "netbird.conf";
 #endif

@@ -1,3 +1,6 @@
+#if defined(PLATFORM_SWITCH) && defined(BOREALIS_USE_DEKO3D)
+#include "streaming/video/deko3d/HandheldFilter.hpp"
+#endif
 //
 //  ingame_overlay.cpp
 //  Moonlight
@@ -29,6 +32,7 @@
 #include "features/video/ZoomPanStore.hpp"
 #include "features/video/ZoomPanState.hpp"
 #include "host/GameStreamHostCapabilities.hpp"
+#include "streaming/AVFrameHolder.hpp"
 #include "streaming/InputManager.hpp"
 #include "Limelight.h"
 #include "libgamestream/client.h"
@@ -923,10 +927,43 @@ OptionsTab::OptionsTab(StreamingView* streamView) : streamView(streamView) {
         return true;
     });
 
+#if defined(PLATFORM_SWITCH) && defined(BOREALIS_USE_DEKO3D)
+    handheldFilter->init("True 4:4:4 RGB / Lanczos-3", handheld::enabled,
+                         [](bool on) {
+                             handheld::enabled = on;
+                             Settings::instance().set_handheld_lanczos(on);
+                             Settings::instance().save();
+                         });
+    handheldHevc10Bit->init("10-bit HEVC Main10 (next stream)", handheld::hevc10Bit,
+                            [](bool on) {
+                                handheld::hevc10Bit = on;
+                                Settings::instance().set_handheld_hevc_10bit(on);
+                                Settings::instance().save();
+                            });
+    handheldNvdecBoost->init("NVDEC adaptive clock (DFS)", handheld::nvdecMaxClock,
+                             [](bool on) {
+                                 handheld::nvdecMaxClock = on;
+                                 handheld::applyNvdecBoost(on);
+                                 Settings::instance().set_handheld_nvdec_boost(on);
+                                 Settings::instance().save();
+                             });
+    handheldLatency->init("Latency HUD", handheld::hud,
+                          [](bool on) {
+                              handheld::hud = on;
+                              Settings::instance().set_handheld_hud(on);
+                              Settings::instance().save();
+                          });
+#else
+    handheldFilter->setVisibility(Visibility::GONE);
+    handheldHevc10Bit->setVisibility(Visibility::GONE);
+    handheldNvdecBoost->setVisibility(Visibility::GONE);
+    handheldLatency->setVisibility(Visibility::GONE);
+#endif
     optionsLowLatencyPacing->init(
         "artemis/settings/low_latency_pacing"_i18n,
         Settings::instance().low_latency_pacing(), [](bool value) {
             Settings::instance().set_low_latency_pacing(value);
+            AVFrameHolder::instance().setLowLatencyPacing(value);
             Settings::instance().save();
         });
 

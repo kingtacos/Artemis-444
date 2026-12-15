@@ -1,0 +1,13 @@
+diff --git a/library/include/borealis/platforms/switch/switch_video.hpp b/library/include/borealis/platforms/switch/switch_video.hpp
+index 3a342b0..93efa0c 100644
+--- a/library/include/borealis/platforms/switch/switch_video.hpp
++++ b/library/include/borealis/platforms/switch/switch_video.hpp
+@@ -31,7 +31,7 @@ typedef Event _LibNXEvent; // "Event" alone clashes with brls::Event
+ namespace brls
+ {
+ 
+-static constexpr const unsigned FRAMEBUFFERS_COUNT = 3;
++static constexpr const unsigned FRAMEBUFFERS_COUNT = 2;
+ 
+ // deko3d video context
+ class SwitchVideoContext : public VideoContext

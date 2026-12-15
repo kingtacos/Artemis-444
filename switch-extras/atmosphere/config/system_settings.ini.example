@@ -1,0 +1,5 @@
+; Merge into: /atmosphere/config/system_settings.ini on your Switch SD card.
+; Unlocks 80 MHz 802.11ac PHY (866.7 Mbps link rate) on compatible Switch Wi-Fi chips.
+
+[wlan_config]
+force_enable_80mhz_support = u8!0x1

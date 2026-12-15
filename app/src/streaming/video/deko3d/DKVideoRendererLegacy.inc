@@ -18,41 +18,85 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
+#include <unistd.h>
 
-static const glm::vec3 gl_color_offset(bool color_full) {
-    static const glm::vec3 limitedOffsets = {16.0f / 255.0f, 128.0f / 255.0f,
-                                             128.0f / 255.0f};
-    static const glm::vec3 fullOffsets = {0.0f, 128.0f / 255.0f, 128.0f / 255.0f};
-    return color_full ? fullOffsets : limitedOffsets;
+static const glm::vec3 gl_color_offset(bool color_full, bool is_10bit = false) {
+    // 8-bit NV12 (R8_Unorm / RG8_Unorm): values in [0..255] / 255.
+    static const glm::vec3 limitedOffsets8 = {16.0f / 255.0f, 128.0f / 255.0f,
+                                              128.0f / 255.0f};
+    static const glm::vec3 fullOffsets8 = {0.0f, 128.0f / 255.0f,
+                                           128.0f / 255.0f};
+    // 10-bit P010 (R16_Unorm / RG16_Unorm): 10-bit values in MSB bits [15:6]
+    // (v << 6) / 65535. Neutral chroma = (512 << 6) / 65535 = 32768 / 65535;
+    // limited-range black Y = (64 << 6) / 65535 = 4096 / 65535.
+    static const glm::vec3 limitedOffsets10 = {
+        4096.0f / 65535.0f, 32768.0f / 65535.0f, 32768.0f / 65535.0f};
+    static const glm::vec3 fullOffsets10 = {
+        0.0f, 32768.0f / 65535.0f, 32768.0f / 65535.0f};
+    if (is_10bit)
+        return color_full ? fullOffsets10 : limitedOffsets10;
+    return color_full ? fullOffsets8 : limitedOffsets8;
 }
 
 static const glm::mat3 gl_color_matrix(enum AVColorSpace color_space,
-                                       bool color_full) {
-    static const glm::mat3 bt601Lim = {1.1644f, 1.1644f, 1.1644f, 0.0f, -0.3917f,
-                                       2.0172f, 1.5960f, -0.8129f, 0.0f};
+                                       bool color_full, bool is_10bit = false) {
+    // Exact ITU-R YCbCr -> RGB matrices (column-major: col0=Y, col1=Cb, col2=Cr).
+    // Full-range normalized basis (Y in [0,1], Cb/Cr in [-0.5,+0.5]):
     static const glm::mat3 bt601Full = {
-        1.0f, 1.0f, 1.0f, 0.0f, -0.3441f, 1.7720f, 1.4020f, -0.7141f, 0.0f};
-    static const glm::mat3 bt709Lim = {1.1644f, 1.1644f, 1.1644f, 0.0f, -0.2132f,
-                                       2.1124f, 1.7927f, -0.5329f, 0.0f};
+        1.0f, 1.0f, 1.0f, 0.0f, -0.344136f, 1.772000f,
+        1.402000f, -0.714136f, 0.0f};
     static const glm::mat3 bt709Full = {
-        1.0f, 1.0f, 1.0f, 0.0f, -0.1873f, 1.8556f, 1.5748f, -0.4681f, 0.0f};
-    static const glm::mat3 bt2020Lim = {1.1644f, 1.1644f, 1.1644f, 0.0f, -0.1874f,
-                                        2.1418f, 1.6781f, -0.6505f, 0.0f};
+        1.0f, 1.0f, 1.0f, 0.0f, -0.187324f, 1.855600f,
+        1.574800f, -0.468124f, 0.0f};
     static const glm::mat3 bt2020Full = {
-        1.0f, 1.0f, 1.0f, 0.0f, -0.1646f, 1.8814f, 1.4746f, -0.5714f, 0.0f};
+        1.0f, 1.0f, 1.0f, 0.0f, -0.164553f, 1.881400f,
+        1.474600f, -0.571353f, 0.0f};
 
+    const glm::mat3* base = &bt601Full;
     switch (color_space) {
     case AVCOL_SPC_SMPTE170M:
     case AVCOL_SPC_BT470BG:
-        return color_full ? bt601Full : bt601Lim;
+        base = &bt601Full;
+        break;
     case AVCOL_SPC_BT709:
-        return color_full ? bt709Full : bt709Lim;
+        base = &bt709Full;
+        break;
     case AVCOL_SPC_BT2020_NCL:
     case AVCOL_SPC_BT2020_CL:
-        return color_full ? bt2020Full : bt2020Lim;
+        base = &bt2020Full;
+        break;
     default:
-        return bt601Lim;
+        // Keep legacy default (BT.601 limited) when unspecified.
+        color_full = false;
+        base = &bt601Full;
+        break;
     }
+
+    float scaleY = 1.0f;
+    float scaleC = 1.0f;
+    if (is_10bit) {
+        if (color_full) {
+            // Peak 10-bit code 1023 << 6 = 65472 in R16_Unorm (/ 65535).
+            scaleY = 65535.0f / 65472.0f;
+            scaleC = 65535.0f / 65472.0f;
+        } else {
+            // Limited 10-bit: Y in [64..940]<<6 (span 876*64=56064),
+            // Cb/Cr in [64..960]<<6 (span 896*64=57344).
+            scaleY = 65535.0f / 56064.0f;
+            scaleC = 65535.0f / 57344.0f;
+        }
+    } else if (!color_full) {
+        // Limited 8-bit: Y in [16..235] (span 219), Cb/Cr in [16..240] (span 224).
+        scaleY = 255.0f / 219.0f;
+        scaleC = 255.0f / 224.0f;
+    }
+
+    glm::mat3 m = *base;
+    m[0] *= scaleY;
+    m[1] *= scaleC;
+    m[2] *= scaleC;
+    return m;
 }
 static enum AVColorSpace to_av_colorspace(int colorspace) {
     switch (colorspace) {
@@ -262,6 +306,24 @@ namespace
         Vertex{{+1.0f, +1.0f, 0.0f}, {1.0f, 0.0f}},
     };
 
+    static bool isFrame10Bit(const AVFrame* frame) {
+        if (!frame)
+            return false;
+        if (frame->format == AV_PIX_FMT_P010)
+            return true;
+        if (frame->format == AV_PIX_FMT_NVTEGRA && frame->hw_frames_ctx &&
+            frame->hw_frames_ctx->data) {
+            const auto* fctx = reinterpret_cast<const AVHWFramesContext*>(
+                frame->hw_frames_ctx->data);
+            return fctx->sw_format == AV_PIX_FMT_P010;
+        }
+        return false;
+    }
+
+    static bool isFramePQ(const AVFrame* frame) {
+        return frame && frame->color_trc == AVCOL_TRC_SMPTE2084;
+    }
+
     static void getFrameColorInfo(AVFrame* frame, AVColorSpace& colorSpace,
                                   bool& colorFull) {
         const bool frameReportsJpeg =
@@ -314,6 +376,7 @@ DKVideoRenderer::~DKVideoRenderer() {
     rcasUniformBuffer.destroy();
 #endif
     releaseImageSlots();
+    passTimes.destroy();
     vertexBuffer.destroy();
     transformUniformBuffer.destroy();
 }
@@ -399,6 +462,8 @@ void DKVideoRenderer::checkAndInitialize(int width, int height, AVFrame* frame) 
 
     m_frame_width = frame->width;
     m_frame_height = frame->height;
+    m_frame_10bit = isFrame10Bit(frame);
+    m_frame_pq = isFramePQ(frame);
 
     m_screen_width = width;
     m_screen_height = height;
@@ -428,6 +493,9 @@ void DKVideoRenderer::checkAndInitialize(int width, int height, AVFrame* frame) 
     // Dynamic descriptor update command buffer with a tiny ring
     updateCmdbuf = dk::CmdBufMaker{dev}.create();
     updateCmdMemRing.allocate(*pool_data, UpdateCmdSliceSize);
+    targetCmd = dk::CmdBufMaker{dev}.create();
+    if (!targetRing.allocate(*pool_data, UpdateCmdSliceSize))
+        return;
 #ifdef SUPPORT_UPSCALING
     presentCmdbuf = dk::CmdBufMaker{dev}.create();
     presentCmdMemRing.allocate(*pool_data, PresentCmdSliceSize);
@@ -462,6 +530,7 @@ void DKVideoRenderer::checkAndInitialize(int width, int height, AVFrame* frame) 
 #endif
 
     // Load the vertex buffer
+    passTimes = pool_data->allocate(32, 16);
     vertexBuffer = pool_data->allocate(sizeof(QuadVertexData), alignof(Vertex));
     memcpy(vertexBuffer.getCpuAddr(), QuadVertexData.data(), vertexBuffer.getSize());
 
@@ -499,11 +568,13 @@ void DKVideoRenderer::checkAndInitialize(int width, int height, AVFrame* frame) 
     sourceTextureId = vctx->allocateImageIndex();
     upscalingTextureId = vctx->allocateImageIndex();
     rcasTextureId = vctx->allocateImageIndex();
+    lanczosHTextureId = vctx->allocateImageIndex();
 #endif
 
     if (lumaTextureId < 0 || chromaTextureId < 0
 #ifdef SUPPORT_UPSCALING
-        || sourceTextureId < 0 || upscalingTextureId < 0 || rcasTextureId < 0
+        || sourceTextureId < 0 || upscalingTextureId < 0 || rcasTextureId < 0 ||
+        lanczosHTextureId < 0
 #endif
     ) {
         brls::Logger::error("{}: Failed to reserve image descriptor slots",
@@ -534,7 +605,8 @@ void DKVideoRenderer::checkAndInitialize(int width, int height, AVFrame* frame) 
 void DKVideoRenderer::updateFrameLayouts() {
     dk::ImageLayoutMaker{dev}
         .setType(DkImageType_2D)
-        .setFormat(DkImageFormat_R8_Unorm)
+        .setFormat(m_frame_10bit ? DkImageFormat_R16_Unorm
+                                 : DkImageFormat_R8_Unorm)
         .setDimensions(m_frame_width, m_frame_height, 1)
         .setFlags(DkImageFlags_UsageLoadStore | DkImageFlags_Usage2DEngine |
                   DkImageFlags_UsageVideo)
@@ -542,7 +614,8 @@ void DKVideoRenderer::updateFrameLayouts() {
 
     dk::ImageLayoutMaker{dev}
         .setType(DkImageType_2D)
-        .setFormat(DkImageFormat_RG8_Unorm)
+        .setFormat(m_frame_10bit ? DkImageFormat_RG16_Unorm
+                                 : DkImageFormat_RG8_Unorm)
         .setDimensions(m_frame_width / 2, m_frame_height / 2, 1)
         .setFlags(DkImageFlags_UsageLoadStore | DkImageFlags_Usage2DEngine |
                   DkImageFlags_UsageVideo)
@@ -562,8 +635,11 @@ bool DKVideoRenderer::ensureUpscalingResources() {
         return false;
     }
 
-    const bool wantRcas = shouldUseRcas() && rcasTextureId >= 0 &&
-                          rcasFragmentShader && rcasUniformBuffer;
+    // The fused post-process shader (rcasFragmentShader) reads upscalingTargetImage
+    // directly into the swapchain framebuffer, so rcasTargetHandle is unused.
+    // Leaving wantRcas=false avoids tearing down/reallocating upscalingTargetHandle
+    // and lanczosHTargetHandle whenever RCAS sharpening is toggled on/off.
+    const bool wantRcas = false;
     const auto rotation =
         artemis::video::DisplayTransformStore::instance().get().rotation;
     const int sourceWidth = artemis::video::swapsDimensions(rotation)
@@ -594,7 +670,7 @@ bool DKVideoRenderer::ensureUpscalingResources() {
     if (wantUpscaling) {
         dk::ImageLayoutMaker{dev}
             .setType(DkImageType_2D)
-            .setFormat(DkImageFormat_RGBA8_Unorm)
+            .setFormat(DkImageFormat_RGB10A2_Unorm)
             .setDimensions(sourceWidth, sourceHeight, 1)
             .setFlags(DkImageFlags_UsageRender | DkImageFlags_UsageLoadStore |
                       DkImageFlags_Usage2DEngine)
@@ -616,7 +692,7 @@ bool DKVideoRenderer::ensureUpscalingResources() {
 
     dk::ImageLayoutMaker{dev}
         .setType(DkImageType_2D)
-        .setFormat(DkImageFormat_RGBA8_Unorm)
+        .setFormat(DkImageFormat_RGB10A2_Unorm)
         .setDimensions(targetWidth, targetHeight, 1)
         .setFlags(DkImageFlags_UsageRender | DkImageFlags_UsageLoadStore |
                   DkImageFlags_Usage2DEngine)
@@ -668,6 +744,7 @@ bool DKVideoRenderer::ensureUpscalingResources() {
         vctx->invalidateImageDescriptors(updateCmdbuf);
     }
     queue.submitCommands(updateCmdMemRing.end(updateCmdbuf));
+    queue.waitIdle();
 
     if (wantUpscaling && sourceTargetHandle && !updatedSource) {
         brls::Logger::error("{}: Failed to bind FSR input descriptor",
@@ -698,7 +775,66 @@ bool DKVideoRenderer::ensureUpscalingResources() {
     return true;
 }
 
+bool DKVideoRenderer::ensureLanczosHResource(int height) {
+    if (lanczosHTargetHandle && m_lanczos_h_height == height) {
+        return true;
+    }
+    if (!pool_images || lanczosHTextureId < 0 || height <= 0) {
+        return false;
+    }
+    if (lanczosHTargetHandle) {
+        lanczosHTargetHandle.destroy();
+        lanczosHTargetImage = dk::Image{};
+        lanczosHTargetLayout = dk::ImageLayout{};
+        lanczosHTargetDesc = dk::ImageDescriptor{};
+        m_lanczos_h_height = 0;
+    }
+    dk::ImageLayoutMaker{dev}
+        .setType(DkImageType_2D)
+        .setFormat(DkImageFormat_R16_Float)
+        .setDimensions(1280, height, 1)
+        .setFlags(DkImageFlags_UsageRender | DkImageFlags_UsageLoadStore |
+                  DkImageFlags_Usage2DEngine)
+        .initialize(lanczosHTargetLayout);
+
+    lanczosHTargetHandle = pool_images->allocate(
+        lanczosHTargetLayout.getSize(), lanczosHTargetLayout.getAlignment());
+    if (!lanczosHTargetHandle) {
+        brls::Logger::warning("{}: Failed to allocate separable Lanczos-3 H target",
+                              __PRETTY_FUNCTION__);
+        return false;
+    }
+
+    lanczosHTargetImage.initialize(lanczosHTargetLayout,
+                                   lanczosHTargetHandle.getMemBlock(),
+                                   lanczosHTargetHandle.getOffset());
+    lanczosHTargetDesc.initialize(lanczosHTargetImage);
+
+    updateCmdMemRing.begin(updateCmdbuf);
+    const bool updated = vctx->updateImageDescriptor(
+        updateCmdbuf, lanczosHTextureId, lanczosHTargetDesc);
+    if (updated) {
+        vctx->invalidateImageDescriptors(updateCmdbuf);
+    }
+    queue.submitCommands(updateCmdMemRing.end(updateCmdbuf));
+    queue.waitIdle();
+    if (!updated) {
+        lanczosHTargetHandle.destroy();
+        lanczosHTargetImage = dk::Image{};
+        lanczosHTargetLayout = dk::ImageLayout{};
+        lanczosHTargetDesc = dk::ImageDescriptor{};
+        return false;
+    }
+    m_lanczos_h_height = height;
+    return true;
+}
+
 void DKVideoRenderer::releaseUpscalingResources() {
+    lanczosHTargetHandle.destroy();
+    lanczosHTargetImage = dk::Image{};
+    lanczosHTargetLayout = dk::ImageLayout{};
+    lanczosHTargetDesc = dk::ImageDescriptor{};
+    m_lanczos_h_height = 0;
     sourceTargetHandle.destroy();
     sourceTargetImage = dk::Image{};
     sourceTargetLayout = dk::ImageLayout{};
@@ -716,10 +852,14 @@ void DKVideoRenderer::releaseUpscalingResources() {
     m_upscaling_target_width = 0;
     m_upscaling_target_height = 0;
     m_rcas_enabled = false;
+    m_handheld_sep_enabled = false;
+    m_direct_sep_enabled = false;
+    directSepPass2Cmdlist = 0;
 }
 
 bool DKVideoRenderer::submitUpscalingPresentPass() {
-    if ((!m_dithering_enabled && !m_upscaling_enabled && !m_rcas_enabled) ||
+    if ((!m_dithering_enabled && !m_upscaling_enabled && !m_rcas_enabled &&
+         !m_deband_enabled && !m_deblock_enabled && !m_handheld_sep_enabled) ||
         upscalingTextureId < 0 ||
         !upscalingTargetHandle || !upscalingPassFragmentShader) {
         return false;
@@ -759,43 +899,21 @@ bool DKVideoRenderer::submitUpscalingPresentPass() {
     presentCmdbuf.bindVtxAttribState(VertexAttribState);
     presentCmdbuf.bindVtxBufferState(VertexBufferState);
 
-    if (m_rcas_enabled && rcasTextureId >= 0 && rcasTargetHandle &&
-        rcasFragmentShader && rcasUniformBuffer) {
-        const auto sharpeningStageStart = PostProcessClock::now();
-        dk::ImageView rcasTarget{rcasTargetImage};
+    const bool fullScreenPresent =
+        m_present_x <= 0.0f && m_present_y <= 0.0f &&
+        m_present_width >= static_cast<float>(m_screen_width) &&
+        m_present_height >= static_cast<float>(m_screen_height);
 
-        presentCmdbuf.bindRenderTargets(&rcasTarget);
-        presentCmdbuf.setViewports(
-            0, {{{0.0f, 0.0f, static_cast<float>(m_upscaling_target_width),
-                  static_cast<float>(m_upscaling_target_height), 0.0f, 1.0f}}});
-        presentCmdbuf.setScissors(
-            0, {{{0, 0, static_cast<uint32_t>(m_upscaling_target_width),
-                  static_cast<uint32_t>(m_upscaling_target_height)}}});
-        presentCmdbuf.bindShaders(DkStageFlag_GraphicsMask,
-                                  {vertexShader, rcasFragmentShader});
-        presentCmdbuf.bindTextures(DkStage_Fragment, 0,
-                                   dkMakeTextureHandle(upscalingTextureId, 0));
-        presentCmdbuf.bindUniformBuffer(DkStage_Fragment, 0,
-                                        rcasUniformBuffer.getGpuAddr(),
-                                        rcasUniformBuffer.getSize());
-        presentCmdbuf.draw(DkPrimitive_Quads, QuadVertexData.size(), 1, 0, 0);
-        presentCmdbuf.barrier(DkBarrier_Tiles, DkInvalidateFlags_Image);
-        finalTextureId = rcasTextureId;
-
-        m_video_render_stats_progress.total_sharpening_time +=
-            toMicroseconds(PostProcessClock::now() - sharpeningStageStart);
-        m_video_render_stats_progress.sharpened_frames++;
-    }
-
-    const auto ditheringStageStart = PostProcessClock::now();
     presentCmdbuf.bindRenderTargets(&colorTarget, &depthTarget);
-    presentCmdbuf.setViewports(
-        0, {{{0.0f, 0.0f, static_cast<float>(m_screen_width),
-              static_cast<float>(m_screen_height), 0.0f, 1.0f}}});
-    presentCmdbuf.setScissors(
-        0, {{{0, 0, static_cast<uint32_t>(m_screen_width),
-              static_cast<uint32_t>(m_screen_height)}}});
-    presentCmdbuf.clearColor(0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, 1.0f);
+    if (!fullScreenPresent) {
+        presentCmdbuf.setViewports(
+            0, {{{0.0f, 0.0f, static_cast<float>(m_screen_width),
+                  static_cast<float>(m_screen_height), 0.0f, 1.0f}}});
+        presentCmdbuf.setScissors(
+            0, {{{0, 0, static_cast<uint32_t>(m_screen_width),
+                  static_cast<uint32_t>(m_screen_height)}}});
+        presentCmdbuf.clearColor(0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, 1.0f);
+    }
     presentCmdbuf.setViewports(
         0, {{{m_present_x, m_present_y, m_present_width,
               m_present_height, 0.0f, 1.0f}}});
@@ -804,19 +922,78 @@ bool DKVideoRenderer::submitUpscalingPresentPass() {
               static_cast<uint32_t>(std::max(0.0f, std::floor(m_present_y))),
               static_cast<uint32_t>(std::max(1.0f, std::ceil(m_present_width))),
               static_cast<uint32_t>(std::max(1.0f, std::ceil(m_present_height)))}}});
-    presentCmdbuf.bindShaders(DkStageFlag_GraphicsMask,
-                              {vertexShader, upscalingPassFragmentShader});
-    presentCmdbuf.bindTextures(DkStage_Fragment, 0,
-                               dkMakeTextureHandle(finalTextureId, 0));
-    presentCmdbuf.bindUniformBuffer(DkStage_Fragment, 0,
-                                    ditheringUniformBuffer.getGpuAddr(),
-                                    ditheringUniformBuffer.getSize());
-    presentCmdbuf.draw(DkPrimitive_Quads, QuadVertexData.size(), 1, 0, 0);
 
-    if (m_dithering_enabled) {
-        m_video_render_stats_progress.total_dithering_time +=
-            toMicroseconds(PostProcessClock::now() - ditheringStageStart);
-        m_video_render_stats_progress.dithered_frames++;
+    const bool useFusedPost =
+        (m_rcas_enabled || m_deband_enabled || m_deblock_enabled ||
+         m_dithering_enabled || (m_handheld_sep_enabled && m_frame_10bit)) &&
+        rcasFragmentShader && rcasUniformBuffer;
+    if (useFusedPost) {
+        const auto postStageStart = PostProcessClock::now();
+        RcasConstants postConstants = {};
+        if (m_rcas_enabled) {
+            const float requestedStrength =
+                std::clamp(Settings::instance().rcas_strength(), 0.0f, 1.0f);
+            populateRcasConstants(postConstants, requestedStrength);
+            m_rcas_strength = requestedStrength;
+        } else {
+            postConstants.control[0] = 0u;
+        }
+        // Deband threshold: gentler 2.0/255 on 10-bit P010 (0.25-code precision)
+        // to preserve subtle clouds/mist/skin; 4.0/255 on 8-bit NV12.
+        const float debandThresh = m_frame_10bit ? (2.0f / 255.0f) : (4.0f / 255.0f);
+        postConstants.control[1] =
+            m_deband_enabled ? floatToBits(debandThresh) : 0u;
+        const float ditherStrength =
+            m_dithering_enabled
+                ? std::clamp(Settings::instance().dithering_strength(), 1.0f, 10.0f)
+                : ((m_deband_enabled || m_frame_10bit) ? 1.0f : 0.0f);
+        const float deblockStrength =
+            m_deblock_enabled ? (m_frame_10bit ? 0.30f : 0.45f) : 0.0f;
+        const uint32_t ditherFixed =
+            static_cast<uint32_t>(std::lround(ditherStrength * 1000.0f)) & 0xFFFFu;
+        const uint32_t deblockFixed =
+            static_cast<uint32_t>(std::lround(deblockStrength * 1000.0f)) & 0xFFFFu;
+        postConstants.control[2] = ditherFixed | (deblockFixed << 16u);
+        postConstants.control[3] = m_post_frame++;
+
+        presentCmdbuf.bindShaders(DkStageFlag_GraphicsMask,
+                                  {vertexShader, rcasFragmentShader});
+        presentCmdbuf.bindTextures(DkStage_Fragment, 0,
+                                   dkMakeTextureHandle(finalTextureId, 0));
+        presentCmdbuf.bindUniformBuffer(DkStage_Fragment, 0,
+                                        rcasUniformBuffer.getGpuAddr(),
+                                        rcasUniformBuffer.getSize());
+        presentCmdbuf.pushConstants(rcasUniformBuffer.getGpuAddr(),
+                                    rcasUniformBuffer.getSize(), 0,
+                                    sizeof(postConstants), &postConstants);
+        presentCmdbuf.draw(DkPrimitive_Quads, QuadVertexData.size(), 1, 0, 0);
+
+        const auto elapsedUs =
+            toMicroseconds(PostProcessClock::now() - postStageStart);
+        if (m_rcas_enabled) {
+            m_video_render_stats_progress.total_sharpening_time += elapsedUs;
+            m_video_render_stats_progress.sharpened_frames++;
+        }
+        if (m_dithering_enabled || m_deband_enabled) {
+            m_video_render_stats_progress.total_dithering_time += elapsedUs;
+            m_video_render_stats_progress.dithered_frames++;
+        }
+    } else {
+        const auto ditheringStageStart = PostProcessClock::now();
+        presentCmdbuf.bindShaders(DkStageFlag_GraphicsMask,
+                                  {vertexShader, upscalingPassFragmentShader});
+        presentCmdbuf.bindTextures(DkStage_Fragment, 0,
+                                   dkMakeTextureHandle(finalTextureId, 0));
+        presentCmdbuf.bindUniformBuffer(DkStage_Fragment, 0,
+                                        ditheringUniformBuffer.getGpuAddr(),
+                                        ditheringUniformBuffer.getSize());
+        presentCmdbuf.draw(DkPrimitive_Quads, QuadVertexData.size(), 1, 0, 0);
+
+        if (m_dithering_enabled) {
+            m_video_render_stats_progress.total_dithering_time +=
+                toMicroseconds(PostProcessClock::now() - ditheringStageStart);
+            m_video_render_stats_progress.dithered_frames++;
+        }
     }
 
     queue.submitCommands(presentCmdMemRing.end(presentCmdbuf));
@@ -824,7 +1001,23 @@ bool DKVideoRenderer::submitUpscalingPresentPass() {
 }
 #endif
 
+// Swapchain ownership rotates at beginFrame. A cached draw must never
+// retain the previous image slot. Only this small binding is per-frame.
+bool DKVideoRenderer::bindCurrentTarget() {
+    auto* fb = vctx->getFramebuffer();
+    auto* depth = vctx->getDepthBuffer();
+    if (!fb || !depth) return false;
+    dk::ImageView colorView{*fb}, depthView{*depth};
+    targetRing.begin(targetCmd);
+    targetCmd.bindRenderTargets(&colorView, &depthView);
+    queue.submitCommands(targetRing.end(targetCmd));
+    return true;
+}
+
 void DKVideoRenderer::recordStaticCommands(AVFrame* frame) {
+    directDraw = false;
+    directSepPass2Cmdlist = 0;
+    bool directSepRecorded = false;
     AVColorSpace colorSpace = AVCOL_SPC_UNSPECIFIED;
     bool colorFull = false;
     getFrameColorInfo(frame, colorSpace, colorFull);
@@ -879,6 +1072,22 @@ void DKVideoRenderer::recordStaticCommands(AVFrame* frame) {
             }
         }
     }
+    const SourceViewport sourceViewport = {
+        geometry.source.x, geometry.source.y,
+        geometry.source.width, geometry.source.height};
+    filterRequested = handheld::enabled;
+    timingRequested = handheld::hud;
+    const bool is1080Src = (m_frame_width == 1920 && m_frame_height == 1080 &&
+                            sourceViewport.width == 1920.f && sourceViewport.height == 1080.f);
+    const bool is1440Src = (m_frame_width == 2560 && m_frame_height == 1440 &&
+                            sourceViewport.width == 2560.f && sourceViewport.height == 1440.f);
+    handheld::active = filterRequested &&
+        handheld::eligible(m_frame_width, m_frame_height, m_screen_width,
+                           m_screen_height, static_cast<int>(rotation), zoomPan.zoom) &&
+        (is1080Src || is1440Src) &&
+        m_present_width == 1280.f && m_present_height == 720.f;
+    handheld::is1440p = handheld::active && is1440Src;
+
 #ifdef SUPPORT_UPSCALING
     const bool requestedDithering = shouldUseDithering();
 #else
@@ -887,25 +1096,45 @@ void DKVideoRenderer::recordStaticCommands(AVFrame* frame) {
     const bool requestedUpscaling = shouldUseUpscaling();
 #ifdef SUPPORT_UPSCALING
     const bool requestedRcas = shouldUseRcas();
+    const bool requestedDeband =
+        handheld::deband && m_frame_width > 0 && m_frame_height > 0 &&
+        m_screen_width > 0 && m_screen_height > 0;
+    const bool requestedDeblock =
+        handheld::deblock && m_frame_width > 0 && m_frame_height > 0 &&
+        m_screen_width > 0 && m_screen_height > 0;
 #else
     const bool requestedRcas = false;
+    const bool requestedDeband = false;
+    const bool requestedDeblock = false;
 #endif
     bool useDithering = requestedDithering;
     bool useUpscaling = requestedUpscaling;
     bool useRcas = requestedRcas;
+    bool useDeband = requestedDeband;
+    bool useDeblock = requestedDeblock;
+    const bool needPostTarget =
+        useDithering || useUpscaling || useRcas || useDeband || useDeblock;
+    const bool useTiled444 =
+        handheld::is1440p && handheld::tiled444 && !isFramePQ(frame);
+    bool useDirectSep = handheld::active && !useTiled444 && !needPostTarget;
+    bool useHandheldSep = handheld::active && !useTiled444 && needPostTarget;
 #ifdef SUPPORT_UPSCALING
-    if ((useDithering || useUpscaling || useRcas) && !ensureUpscalingResources()) {
+    if (needPostTarget && !ensureUpscalingResources()) {
         brls::Logger::warning("{}: Falling back to direct presentation path",
                               __PRETTY_FUNCTION__);
         useDithering = false;
         useUpscaling = false;
         useRcas = false;
+        useDeband = false;
+        useDeblock = false;
+        useHandheldSep = false;
+        useDirectSep = handheld::active;
     }
 #endif
 
     Transformation displayTransformState = {};
-    const glm::vec3 colorOffset = gl_color_offset(colorFull);
-    const glm::mat3 colorMatrix = gl_color_matrix(colorSpace, colorFull);
+    const glm::vec3 colorOffset = gl_color_offset(colorFull, m_frame_10bit);
+    const glm::mat3 colorMatrix = gl_color_matrix(colorSpace, colorFull, m_frame_10bit);
 
     displayTransformState.yuvmat_col0[0] = colorMatrix[0][0];
     displayTransformState.yuvmat_col0[1] = colorMatrix[0][1];
@@ -928,12 +1157,26 @@ void DKVideoRenderer::recordStaticCommands(AVFrame* frame) {
     displayTransformState.offset[3] = 0.0f;
     displayTransformState.orientation[0] = static_cast<float>(rotation);
 
-    const SourceViewport sourceViewport = {
-        geometry.source.x, geometry.source.y,
-        geometry.source.width, geometry.source.height};
     setTransformUvData(displayTransformState, sourceViewport, logicalWidth,
                        logicalHeight);
 
+    displayTransformState.orientation[1] =
+        useTiled444 ? 10.0f : (handheld::active ? 1.f : 0.f);
+    if (useTiled444 && !needPostTarget && m_frame_10bit) {
+        displayTransformState.offset[3] = 1.0f / 255.0f;
+    }
+    m_chroma_guide_requested = handheld::chromaGuide;
+    m_linear_light_requested = handheld::linearLight;
+    m_tiled444_requested = handheld::tiled444;
+    m_frame_pq = isFramePQ(frame);
+    const bool useLinearLight = m_linear_light_requested && !m_frame_pq;
+    displayTransformState.orientation[2] = m_chroma_guide_requested ? 1.f : 0.f;
+    displayTransformState.orientation[3] = m_frame_pq ? 1.f : 0.f;
+    handheld::is10Bit = m_frame_10bit;
+    handheld::isPQ = m_frame_pq;
+    handheld::timing = {};
+    // Recording happens at initialization or after a queue idle on state change.
+    if (passTimes) memset(passTimes.getCpuAddr(), 0, 32);
     Transformation sourceTransformState = displayTransformState;
     setTransformUvData(
         sourceTransformState,
@@ -996,17 +1239,16 @@ void DKVideoRenderer::recordStaticCommands(AVFrame* frame) {
         cmdbuf.pushConstants(transformUniformBuffer.getGpuAddr(),
                              transformUniformBuffer.getSize(), 0,
                              sizeof(transformState), &transformState);
+        // Time only the conversion + resize draw, without waiting on this frame.
+        if (timingRequested && passTimes)
+            cmdbuf.reportCounter(DkCounter_Timestamp, passTimes.getGpuAddr());
         cmdbuf.draw(DkPrimitive_Quads, QuadVertexData.size(), 1, 0, 0);
+        if (timingRequested && passTimes)
+            cmdbuf.reportCounter(DkCounter_Timestamp, passTimes.getGpuAddr() + 16);
     };
 
     auto bindFramebufferContent = [&]() {
-        dk::Image* framebuffer = vctx->getFramebuffer();
-        dk::Image* depthBuffer = vctx->getDepthBuffer();
-        if (!framebuffer || !depthBuffer)
-            return false;
-        dk::ImageView colorTarget{*framebuffer};
-        dk::ImageView depthTarget{*depthBuffer};
-        cmdbuf.bindRenderTargets(&colorTarget, &depthTarget);
+        directDraw = true;
         cmdbuf.setViewports(
             0, {{{0.0f, 0.0f, static_cast<float>(m_screen_width),
                   static_cast<float>(m_screen_height), 0.0f, 1.0f}}});
@@ -1054,22 +1296,134 @@ void DKVideoRenderer::recordStaticCommands(AVFrame* frame) {
                                  easuUniformBuffer.getGpuAddr(),
                                  easuUniformBuffer.getSize());
         cmdbuf.draw(DkPrimitive_Quads, QuadVertexData.size(), 1, 0, 0);
-    } else if (useDithering || useRcas) {
-        bindRenderTarget(upscalingTargetImage, m_upscaling_target_width,
-                         m_upscaling_target_height);
-        drawDecodePass(displayTransformState);
+    } else if (useDirectSep && ensureLanczosHResource(m_frame_height)) {
+        // Direct-to-swapchain 2-pass separable Lanczos-3 (RCAS/Deband/Deblock OFF):
+        //   Pass 1 (cmdlist): H filter into lanczosHTargetImage (1280 x srcH R16F)
+        //   Pass 2 (directSepPass2Cmdlist): V filter + chroma + inline 10-bit spatial IGN dither
+        //     straight into the bound swapchain framebuffer (skips 3rd pass & 3.75 MiB RT).
+        Transformation horizTransform = displayTransformState;
+        horizTransform.orientation[1] = handheld::is1440p
+            ? (useLinearLight ? 6.0f : 4.0f)
+            : (useLinearLight ? 8.0f : 2.0f);
+        horizTransform.offset[3] = 0.0f;
+        Transformation vertTransform = displayTransformState;
+        vertTransform.orientation[1] = handheld::is1440p
+            ? (useLinearLight ? 7.0f : 5.0f)
+            : (useLinearLight ? 9.0f : 3.0f);
+        vertTransform.offset[3] = m_frame_10bit ? (1.0f / 255.0f) : 0.0f;
+
+        bindRenderTarget(lanczosHTargetImage, 1280, m_frame_height);
+        bindFullscreenState(fragmentShader);
+        cmdbuf.bindTextures(DkStage_Fragment, 0,
+                            dkMakeTextureHandle(lumaTextureId, 0));
+        cmdbuf.bindTextures(DkStage_Fragment, 1,
+                            dkMakeTextureHandle(chromaTextureId, 0));
+        cmdbuf.bindUniformBuffer(DkStage_Fragment, 0,
+                                 transformUniformBuffer.getGpuAddr(),
+                                 transformUniformBuffer.getSize());
+        cmdbuf.pushConstants(transformUniformBuffer.getGpuAddr(),
+                             transformUniformBuffer.getSize(), 0,
+                             sizeof(horizTransform), &horizTransform);
+        if (timingRequested && passTimes)
+            cmdbuf.reportCounter(DkCounter_Timestamp, passTimes.getGpuAddr());
+        cmdbuf.draw(DkPrimitive_Quads, QuadVertexData.size(), 1, 0, 0);
+        cmdbuf.barrier(DkBarrier_Tiles,
+                       DkInvalidateFlags_Image | DkInvalidateFlags_Shader);
+        cmdlist = cmdbuf.finishList();
+
+        // Swapchain target is bound via bindCurrentTarget() right before Pass 2.
+        cmdbuf.setViewports(
+            0, {{{m_present_x, m_present_y, m_present_width,
+                  m_present_height, 0.0f, 1.0f}}});
+        cmdbuf.setScissors(
+            0, {{{static_cast<uint32_t>(std::max(0.0f, std::floor(m_present_x))),
+                  static_cast<uint32_t>(std::max(0.0f, std::floor(m_present_y))),
+                  static_cast<uint32_t>(std::max(1.0f, std::ceil(m_present_width))),
+                  static_cast<uint32_t>(std::max(1.0f, std::ceil(m_present_height)))}}});
+        bindFullscreenState(fragmentShader);
+        cmdbuf.bindTextures(DkStage_Fragment, 0,
+                            dkMakeTextureHandle(lumaTextureId, 0));
+        cmdbuf.bindTextures(DkStage_Fragment, 1,
+                            dkMakeTextureHandle(chromaTextureId, 0));
+        cmdbuf.bindTextures(DkStage_Fragment, 2,
+                            dkMakeTextureHandle(lanczosHTextureId, 0));
+        cmdbuf.bindUniformBuffer(DkStage_Fragment, 0,
+                                 transformUniformBuffer.getGpuAddr(),
+                                 transformUniformBuffer.getSize());
+        cmdbuf.pushConstants(transformUniformBuffer.getGpuAddr(),
+                             transformUniformBuffer.getSize(), 0,
+                             sizeof(vertTransform), &vertTransform);
+        cmdbuf.barrier(DkBarrier_None, DkInvalidateFlags_Shader);
+        cmdbuf.draw(DkPrimitive_Quads, QuadVertexData.size(), 1, 0, 0);
+        if (timingRequested && passTimes)
+            cmdbuf.reportCounter(DkCounter_Timestamp, passTimes.getGpuAddr() + 16);
+        directSepPass2Cmdlist = cmdbuf.finishList();
+        directSepRecorded = true;
+    } else if (useDithering || useRcas || useDeband || useDeblock || useHandheldSep) {
+        if (handheld::active && !useTiled444 && ensureLanczosHResource(m_frame_height)) {
+            // 2-pass separable Lanczos-3:
+            //   1080p: H (1920x1080->1280x1080 R16F) then V + chroma (1280x720)
+            //   1440p: H (2560x1440->1280x1440 R16F) then V + native 1:1 4:4:4 chroma (1280x720)
+            Transformation horizTransform = displayTransformState;
+            horizTransform.orientation[1] = handheld::is1440p
+                ? (useLinearLight ? 6.0f : 4.0f)
+                : (useLinearLight ? 8.0f : 2.0f);
+            Transformation vertTransform = displayTransformState;
+            vertTransform.orientation[1] = handheld::is1440p
+                ? (useLinearLight ? 7.0f : 5.0f)
+                : (useLinearLight ? 9.0f : 3.0f);
+
+            bindRenderTarget(lanczosHTargetImage, 1280, m_frame_height);
+            bindFullscreenState(fragmentShader);
+            cmdbuf.bindTextures(DkStage_Fragment, 0,
+                                dkMakeTextureHandle(lumaTextureId, 0));
+            cmdbuf.bindTextures(DkStage_Fragment, 1,
+                                dkMakeTextureHandle(chromaTextureId, 0));
+            cmdbuf.bindUniformBuffer(DkStage_Fragment, 0,
+                                     transformUniformBuffer.getGpuAddr(),
+                                     transformUniformBuffer.getSize());
+            cmdbuf.pushConstants(transformUniformBuffer.getGpuAddr(),
+                                 transformUniformBuffer.getSize(), 0,
+                                 sizeof(horizTransform), &horizTransform);
+            if (timingRequested && passTimes)
+                cmdbuf.reportCounter(DkCounter_Timestamp, passTimes.getGpuAddr());
+            cmdbuf.draw(DkPrimitive_Quads, QuadVertexData.size(), 1, 0, 0);
+            cmdbuf.barrier(DkBarrier_Tiles,
+                           DkInvalidateFlags_Image | DkInvalidateFlags_Shader);
+
+            bindRenderTarget(upscalingTargetImage, m_upscaling_target_width,
+                             m_upscaling_target_height);
+            cmdbuf.bindTextures(DkStage_Fragment, 2,
+                                dkMakeTextureHandle(lanczosHTextureId, 0));
+            cmdbuf.pushConstants(transformUniformBuffer.getGpuAddr(),
+                                 transformUniformBuffer.getSize(), 0,
+                                 sizeof(vertTransform), &vertTransform);
+            cmdbuf.barrier(DkBarrier_None, DkInvalidateFlags_Shader);
+            cmdbuf.draw(DkPrimitive_Quads, QuadVertexData.size(), 1, 0, 0);
+            if (timingRequested && passTimes)
+                cmdbuf.reportCounter(DkCounter_Timestamp, passTimes.getGpuAddr() + 16);
+        } else {
+            bindRenderTarget(upscalingTargetImage, m_upscaling_target_width,
+                             m_upscaling_target_height);
+            drawDecodePass(displayTransformState);
+        }
     } else {
         bindFramebufferContent();
         drawDecodePass(displayTransformState);
     }
 
-    if (useUpscaling || useDithering || useRcas) {
+    if (!directSepRecorded &&
+        (useUpscaling || useDithering || useRcas || useDeband || useDeblock ||
+         useHandheldSep)) {
         cmdbuf.barrier(DkBarrier_Tiles, DkInvalidateFlags_Image);
     }
 #else
+    directDraw = true;
     drawDecodePass(displayTransformState);
 #endif
-    cmdlist = cmdbuf.finishList();
+    if (!directSepRecorded) {
+        cmdlist = cmdbuf.finishList();
+    }
 
     m_color_space = colorSpace;
     m_color_full = colorFull;
@@ -1078,9 +1432,14 @@ void DKVideoRenderer::recordStaticCommands(AVFrame* frame) {
     m_dithering_requested = requestedDithering;
     m_upscaling_requested = requestedUpscaling;
     m_rcas_requested = requestedRcas;
+    m_deband_requested = requestedDeband;
+    m_deblock_requested = requestedDeblock;
 #ifdef SUPPORT_UPSCALING
-    m_rcas_enabled = useRcas && rcasTargetHandle && rcasFragmentShader &&
-                     rcasUniformBuffer;
+    m_rcas_enabled = useRcas && rcasFragmentShader && rcasUniformBuffer;
+    m_deband_enabled = useDeband && rcasFragmentShader && rcasUniformBuffer;
+    m_deblock_enabled = useDeblock && rcasFragmentShader && rcasUniformBuffer;
+    m_handheld_sep_enabled = useHandheldSep;
+    m_direct_sep_enabled = directSepRecorded;
 #endif
 }
 
@@ -1089,8 +1448,16 @@ void DKVideoRenderer::updateRenderState(int width, int height, AVFrame* frame) {
     bool colorFull = false;
     getFrameColorInfo(frame, colorSpace, colorFull);
 
+    const bool frame10Bit = isFrame10Bit(frame);
+    const bool framePQ = isFramePQ(frame);
+    const bool bitDepthChanged = m_frame_10bit != frame10Bit;
+    const bool pqChanged = m_frame_pq != framePQ;
+    const bool chromaChanged = m_chroma_guide_requested != handheld::chromaGuide;
+    const bool linearChanged = m_linear_light_requested != handheld::linearLight;
+    const bool tiledChanged = m_tiled444_requested != handheld::tiled444;
     const bool frameSizeChanged =
-        m_frame_width != frame->width || m_frame_height != frame->height;
+        m_frame_width != frame->width || m_frame_height != frame->height ||
+        bitDepthChanged;
     const bool screenSizeChanged =
         m_screen_width != width || m_screen_height != height;
     const bool colorChanged =
@@ -1124,14 +1491,25 @@ void DKVideoRenderer::updateRenderState(int width, int height, AVFrame* frame) {
         Settings::instance().rcas() && Settings::instance().rcas_strength() > 0.0f &&
         frame->width > 0 && frame->height > 0 &&
         width > 0 && height > 0;
+    const bool requestedDeband =
+        handheld::deband && frame->width > 0 && frame->height > 0 &&
+        width > 0 && height > 0;
+    const bool requestedDeblock =
+        handheld::deblock && frame->width > 0 && frame->height > 0 &&
+        width > 0 && height > 0;
     const bool ditheringChanged = m_dithering_requested != requestedDithering;
     const bool upscalingChanged = m_upscaling_requested != requestedUpscaling;
     const bool rcasChanged = m_rcas_requested != requestedRcas;
+    const bool debandChanged = m_deband_requested != requestedDeband;
+    const bool deblockChanged = m_deblock_requested != requestedDeblock;
 
     if (!frameSizeChanged && !screenSizeChanged && !colorChanged &&
+        !pqChanged && !chromaChanged && !linearChanged && !tiledChanged &&
         !scaleModeChanged && !zoomPanChanged && !fullRangeChanged &&
-        !rotationChanged &&
-        !ditheringChanged && !upscalingChanged && !rcasChanged) {
+        !rotationChanged && filterRequested == handheld::enabled &&
+        timingRequested == handheld::hud &&
+        !ditheringChanged && !upscalingChanged && !rcasChanged &&
+        !debandChanged && !deblockChanged) {
         return;
     }
 
@@ -1140,6 +1518,7 @@ void DKVideoRenderer::updateRenderState(int width, int height, AVFrame* frame) {
     if (frameSizeChanged) {
         m_frame_width = frame->width;
         m_frame_height = frame->height;
+        m_frame_10bit = frame10Bit;
         frameMappings.clear();
         currentMappingIndex = -1;
         updateFrameLayouts();
@@ -1264,6 +1643,11 @@ void DKVideoRenderer::releaseImageSlots() {
         vctx->freeImageIndex(rcasTextureId);
         rcasTextureId = -1;
     }
+
+    if (lanczosHTextureId >= 0) {
+        vctx->freeImageIndex(lanczosHTextureId);
+        lanczosHTextureId = -1;
+    }
 #endif
 }
 
@@ -1286,16 +1670,24 @@ void DKVideoRenderer::draw(NVGcontext* vg, int width, int height, AVFrame* frame
     }
 
     updateRenderState(width, height, frame);
+    if (timingRequested && passTimes)
+        handheld::timing.poll(static_cast<const volatile uint64_t*>(passTimes.getCpuAddr()));
     updateFrameMapping(frame);
 
+    if (directDraw && !bindCurrentTarget()) return;
     if (cmdlist != 0) {
 #ifdef SUPPORT_UPSCALING
-        if (m_dithering_enabled || m_upscaling_enabled || m_rcas_enabled) {
+        if (m_direct_sep_enabled && directSepPass2Cmdlist != 0) {
+            queue.submitCommands(cmdlist);
+            if (!bindCurrentTarget()) return;
+            queue.submitCommands(directSepPass2Cmdlist);
+        } else if (m_dithering_enabled || m_upscaling_enabled || m_rcas_enabled ||
+                   m_deband_enabled || m_deblock_enabled || m_handheld_sep_enabled) {
             const auto postProcessStart = PostProcessClock::now();
             const auto upscalingStageStart = PostProcessClock::now();
+            // cmdlist already ends with DkBarrier_Tiles | DkInvalidateFlags_Image
+            // on the same queue; no extra fence stall or mid-frame queueFlush needed.
             queue.submitCommands(cmdlist);
-            vctx->queueSignalFence(&upscalingFence);
-            vctx->queueWaitFence(&upscalingFence);
 
             if (m_upscaling_enabled) {
                 m_video_render_stats_progress.total_upscaling_time +=
@@ -1304,7 +1696,6 @@ void DKVideoRenderer::draw(NVGcontext* vg, int width, int height, AVFrame* frame
             }
 
             const bool submittedPostProcess = submitUpscalingPresentPass();
-            vctx->queueFlush();
 
             if (submittedPostProcess) {
                 m_video_render_stats_progress.total_post_process_time +=
@@ -1361,8 +1752,8 @@ void DKVideoRenderer::draw(NVGcontext* vg, int width, int height, AVFrame* frame
                 .count();
         const float elapsed_time = static_cast<float>(elapsed_sec * 1000.0);
         m_video_render_stats_cache.rendered_fps =
-            elapsed_time > 0.0f && m_video_render_stats_cache.rendered_frames > 1
-                ? (float)(m_video_render_stats_cache.rendered_frames - 1) /
+            elapsed_time > 0.0f && m_video_render_stats_cache.rendered_frames > 0
+                ? (float)m_video_render_stats_cache.rendered_frames /
                       (elapsed_time / 1000.0f)
                 : 0.0f;
 

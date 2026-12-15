@@ -9,6 +9,9 @@
 #include "../features/stream/AdvancedStreamOptionsStore.hpp"
 #include "../features/stream/FrameRateOptions.hpp"
 #include "../features/stream/VideoCodecFormats.hpp"
+#if defined(PLATFORM_SWITCH) && defined(BOREALIS_USE_DEKO3D)
+#include "video/deko3d/HandheldFilter.hpp"
+#endif
 #include <string.h>
 
 static_assert(artemis::stream::kVideoFormatH264 == VIDEO_FORMAT_H264);
@@ -27,6 +30,7 @@ static void ArtemisInitializeStreamConfiguration(
 
     const auto& options =
         artemis::stream::AdvancedStreamOptionsStore::instance().get();
+    streamConfig->colorSpace = COLORSPACE_REC_709;
     streamConfig->colorRange = options.forceFullRangeVideo
         ? COLOR_RANGE_FULL
         : COLOR_RANGE_LIMITED;

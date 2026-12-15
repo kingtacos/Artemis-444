@@ -1,0 +1,139 @@
+# Host & Nintendo Switch Setup Guide
+
+Step-by-step instructions to reproduce the full **Artemis-444** pipeline (`2560×1440 → 1280×720 @ 60 fps`, True 10-bit `4:4:4` Linear-Light RGB, `140 Mbps` Wi-Fi, whisper-quiet fans).
+
+---
+
+## 1. Windows PC Host (Sunshine)
+
+### Requirements
+- Windows 10/11 PC with **Sunshine** installed (wired Ethernet strongly recommended)
+- NVIDIA RTX GPU (tested on RTX 3080; any NVENC HEVC 10-bit GPU works)
+- A physical or virtual display (e.g. `Virtual Display Driver` / `ZakoHDR`) capable of **`2560×1440 @ 60 Hz`** with **Windows HDR turned OFF** for SDR 10-bit `4:4:4` RGB.
+
+### Step A: Install the True 10-bit `4:4:4` RGB Shaders
+1. Open an **Administrator PowerShell** window inside [`host-sunshine/`](../host-sunshine/).
+2. Run:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\toggle_444.ps1 -Mode on
+   ```
+   - Automatically backs up stock `convert_yuv420_planar_y_ps.hlsl` and `convert_yuv420_packed_uv_type0_ps.hlsl` as `.stock.bak` and restarts `SunshineService`.
+   - **Safe for multi-client households:** The shaders only activate when Sunshine encodes an exact `1:1` `2560×1440` stream. Any `1080p`, `4K`, or scaled client transparently receives normal stock Sunshine output.
+   - To uninstall and restore stock shaders at any time:
+     ```powershell
+     powershell -ExecutionPolicy Bypass -File .\toggle_444.ps1 -Mode off
+     ```
+
+### Step B: Tune NVENC in `sunshine.conf`
+Merge [`host-sunshine/sunshine.conf.example`](../host-sunshine/sunshine.conf.example) into `C:\Program Files\Sunshine\config\sunshine.conf` and restart `SunshineService`:
+
+```ini
+nvenc_preset = 6
+nvenc_twopass = full_res
+nvenc_spatial_aq = enabled
+fec_percentage = 10
+nvenc_vbv_increase = 30
+```
+
+- **Tip:** Disable in-game **Film Grain**, **Chromatic Aberration**, and **Motion Blur** — artificial film grain burns encoder bitrate without adding detail.
+
+---
+
+## 2. Nintendo Switch Client Setup
+
+### Step A: Install `Artemis-444.nro`
+1. Copy `Artemis-444.nro` to `/switch/Artemis-444/Artemis-444.nro` on your SD card.
+   - Completely isolated from stock `/switch/Artemis-Switch/` (does not overwrite stock settings or pairing keys).
+   - If upgrading from an earlier `Artemis-Lanczos` build, it automatically reads your existing `/switch/Artemis-Lanczos/settings.json` so you do not need to re-pair.
+2. Launch in **full-memory title mode** (hold `R` while launching a title) or via a **Home Screen forwarder**.
+   - **Important (Forwarder Core Count):** Build your Home Screen forwarder with **3 cores (default)** — do **not** enable 4-core unlock! Keeping Core 3 free allows HOS `bsdsockets` and the Wi-Fi driver to service `140 Mbps` UDP bursts without contention.
+
+### Step B: Configure In-App Stream Settings
+In Artemis-444 → **Settings**:
+- **Resolution:** `2560×1440`
+- **FPS:** `60`
+- **Video Codec:** `HEVC (H.265)`
+- **Bitrate:** `100 Mbps` (or up to **`140 Mbps`** after installing the HOS Wi-Fi/BSD patches below)
+- **Force Full Range Video:** `ON`
+- **Low Latency Pacing:** `ON`
+- **RCAS / Upscaling / Dithering:** `OFF` (Pass 1 already includes inline 10-bit → 8-bit IGN dithering; enabling RCAS adds an unnecessary 2nd GPU pass)
+
+In the **In-Game Overlay → Options → Artemis Settings**:
+- **True 4:4:4 RGB / Lanczos-3:** `ON`
+- **10-bit HEVC Main10 (next stream):** `ON`
+- **NVDEC adaptive clock (DFS):** `ON`
+- **Latency HUD:** `OFF` (turn on briefly to confirm `4:4:4 RGB 10b   60 fps` and `GPU pass ~1.8 ms`)
+
+---
+
+## 3. Switch OS Wi-Fi & `bsdsockets` Tuning (For `100–140 Mbps` Zero-Drop Wi-Fi)
+
+### A. Set MTU = 1500
+In Switch **System Settings → Internet → Internet Settings → [Your 5 GHz Wi-Fi] → Change Settings → MTU**, change from `1400` to **`1500`**.
+
+### B. Unlock 80 MHz 802.11ac PHY (Atmosphère)
+Merge [`switch-extras/atmosphere/config/system_settings.ini.example`](../switch-extras/atmosphere/config/system_settings.ini.example) into `/atmosphere/config/system_settings.ini`:
+```ini
+[wlan_config]
+force_enable_80mhz_support = u8!0x1
+```
+
+### C. Optional HOS 22.1.0 ExeFS IPS Patches (`switch-extras/atmosphere/exefs_patches/`)
+> **Warning:** ExeFS IPS patches are **strictly tied to the exact HOS firmware Build ID** (here, **HOS 22.1.0**). Atmosphère ignores IPS files whose Build ID does not match your firmware, so they are safe to remove or leave if you update HOS, and will only activate on matching `bsdsockets`/`wlan` Build IDs.
+
+Copy the folders under `switch-extras/atmosphere/exefs_patches/` to `/atmosphere/exefs_patches/` on your SD card and reboot:
+1. **`bsd_lowlatency/82E8F5E56B40BA17D4373EAEA0A85303126661A2.ips`** (`SHA-256: 73e51a05e55c08efc959c34fdf045f5fa056ed9e26c34bb66db00ff92b045759`)
+   - Raises FreeBSD `net.isr.defaultqlimit` from `256 → 1024` (prevents UDP drop storms above ~35–40 Mbps).
+   - Adds a packed-batch UDP `recv` IPC fast path automatically detected by Artemis-444.
+2. **`wlan_lowlatency/CB93DC8123432C1C14269C6817B2F29CE4008525.ips`** (`SHA-256: 3e25dcc26d8472dbdbeb490c008eba87a8f716308c3604d6cca7d64fb5e4b9f8`)
+   - Forces `WLC_SET_PM = 0` while awake, eliminating 10–100 ms Wi-Fi power-save beacon jitter spikes.
+
+To revert, simply delete those two folders under `/atmosphere/exefs_patches/` and reboot.
+
+---
+
+## 4. Quiet-Fan Mariko `sys-clk` Profile
+
+Merge [`switch-extras/config/sys-clk/config.ini.example`](../switch-extras/config/sys-clk/config.ini.example) into `/config/sys-clk/config.ini` using your forwarder's 16-digit Title ID:
+
+```ini
+[<YOUR_FORWARDER_TITLE_ID>]
+handheld_cpu=918
+handheld_gpu=153
+handheld_mem=1331
+handheld_charging_cpu=1020
+handheld_charging_gpu=153
+handheld_charging_mem=1331
+docked_cpu=1020
+docked_gpu=307
+docked_mem=1331
+```
+
+Why these exact clocks?
+- **`918 MHz` CPU:** Lowest tested Mariko CPU step that handles `140 Mbps` bursts with `0` drops.
+- **`153 MHz` GPU:** Single-pass `4:4:4` RGB unpacker completes in `~1.8–2.0 ms` (GPU voltage already floors at `153 MHz`; `76 MHz` misses 60 fps).
+- **`1331 MHz` MEM:** Lowest valid Mariko handheld DRAM clock above `204 MHz` in upstream `sys-clk`.
+- **NVDEC:** Automatically scaled in-app by `NvdecDfs` (`384–716.8 MHz` knee), keeping the Switch fan near-silent.
+
+---
+
+## 5. Building from Source
+
+Requires a `devkitPro` (`devkitA64` + `uam`) Linux/Docker/WSL2 environment (matching upstream `.github/workflows/docker-image.yml`):
+
+```bash
+git clone --recursive https://github.com/kingtacos/Artemis-444.git
+cd Artemis-444
+
+# If you modify app/src/streaming/video/deko3d/texture_fsh.glsl, recompile it first:
+uam -s frag app/src/streaming/video/deko3d/texture_fsh.glsl -o resources/shaders/texture_fsh.dksh
+
+cmake -B build/switch -DPLATFORM_SWITCH=ON -DUSE_DEKO3D=ON \
+  -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake"
+cmake --build build/switch --target Moonlight.nro -j"$(nproc)"
+```
+
+Deploy safely over Switch FTP with SHA-256 verification:
+```bash
+python3 scripts/deploy_switch.py --host <SWITCH_IP> --install build/switch/Moonlight.nro
+```
