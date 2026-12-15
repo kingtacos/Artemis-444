@@ -1,5 +1,14 @@
 # Artemis-444 for Nintendo Switch
 
+> [!IMPORTANT]
+> **Disclaimer — Presented AS IS:**
+> This project has **not been tested by anyone else** — it has only been run and verified on my own setup below, where it works cleanly for me. All of the documentation and writeups in this repository were written by **Neon (AI)**, and everything here (binaries, shaders, patches, and docs) is provided **AS IS** with no guarantees for other hardware, firmware versions, or network environments.
+>
+> **Tested Environment:**
+> - **Host PC:** AMD Ryzen 7 5700X (8-Core) · NVIDIA GeForce RTX 3080 · 64 GB RAM · Windows 11 Pro · Sunshine (`nvenc_preset = 6`, `full_res`, `spatial-aq`) · Virtual Display (`2560×1440 @ 60 Hz`, SDR)
+> - **Network:** Wired 1 Gbps Ethernet (PC) → 5 GHz 80 MHz 802.11ac Wi-Fi (`866.7 Mbps` PHY, `MTU 1500`, ~`2 ms` LAN RTT)
+> - **Switch Client:** Nintendo Switch (Mariko) · HOS `22.1.0` + Atmosphère (`bsd_lowlatency` & `wlan_lowlatency` IPS patches, `sys-clk` `918 / 153 / 1331`)
+
 **True 10-bit `4:4:4` Linear-Light RGB supersampled game streaming (`2560×1440 → 1280×720 @ 60 fps`, up to `140 Mbps`) with sub-frame latency and cool-fan thermal tuning for Nintendo Switch.**
 
 Forked from [Artemis-Switch v1.5.5](https://github.com/antoinebou12/Artemis-Switch/tree/v1.5.5) (derived from [XITRIX/Moonlight-Switch](https://github.com/XITRIX/Moonlight-Switch)).
