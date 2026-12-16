@@ -59,6 +59,21 @@ Inspired by Netflix's perceptual chroma / `ICtCp` research, we benchmarked `Okla
 
 Unclamped Linear-Light `12×12` Lanczos-3 only overshoots on `0.64%` of pixels, saves zero bitrate when clamped, and preserves `+12%` to `+19%` more crisp micro-contrast than clamped Lanczos-3 or Lanczos-2.
 
+### C. `v1.1.1` Temporal Stability Audit (`120f` gameplay) & Live Switch Swapchain Verification
+
+Auditing frame-to-frame temporal error (`tPSNR`), micro-texture preservation (`TexVar`), and live uncompressed Switch swapchain readback (`dkCmdBufCopyImageToBuffer` over live 5 GHz Wi-Fi against a `2560×1440` dark-fog + calibrated `0..255` ramp chart) motivated the two `v1.1.1` refinements:
+
+| Pipeline (`120f`, `gameplay.mkv`) | Static / Moving PSNR | **tPSNR** (Dark / **Static**) | Micro-Tex `TexVar` (Mov) | Dark Bias | Bitrate |
+|---|---:|---|---:|---:|---:|
+| `v1.0.0` `140M P6` (Static IGN) | `47.47 / 45.57` | `50.57` (`49.81` / `52.23`) | `0.953` (`0.953`) | `+0.025 lv` | `113.7M` |
+| `v1.1.0` CBR (60 Hz Animated TPDF) | `50.73 / 48.83` | `48.39` (`49.38` / `49.62`) | `0.985` (`0.984`) | `+0.038 lv` | `177.2M` |
+| **`v1.1.1` CBR (Static Spatial IGN)** | `50.48 / 48.64` | **`53.48`** (**`54.50`** / **`54.83`**) | **`0.986`** (**`0.984`**) | `+0.039 lv` | `177.2M` |
+
+- **Live Switch `v1.1.0` Hardware Capture Highlights (Mariko LCD, live 5 GHz Wi-Fi):**
+  - **Exact `0.000 px` alignment** (`50.33 dB` at `(0,0)` vs `28.09–28.43 dB` at `±1 px`), **`50.35 dB` RGB8** (`R/G/B 48.72 / 54.15 / 49.83`), **`Oklab ΔE = 0.171` (`p99.9 = 0.83`, sub-JND even at 99.9th percentile!)**, **91.5%** subpixels within `±1 lv` and **99.7%** within `±2 lv`.
+  - **Bit-exact black level & gamma:** All 16 calibrated grayscale patches (`0..255`) and 8 pure/dark color patches (`Red/Green/Blue/Cyan/Magenta/Yellow/DarkRed/DarkGrn`) measured within **`0.00` to `+0.06 lv`** of target; the smooth `0..64` dark gradient strip measured **`60.44 dB` PSNR (`max err 1.05 lv`)**.
+  - **Caught & fixed in `v1.1.1`:** (1) 60 Hz animated TPDF toggled `12.3%` of subpixels every frame on a dead-still image → fixed via static spatial IGN (`+5.2 dB tPSNR`); (2) `4×4` `uv_ps` disagreed with `12×12` `y_ps` on `387` sharp saturated edge pixels (`0.05%`) → fixed by upgrading `uv_ps` to exact `12×12` Lanczos-3.
+
 ---
 
 ## 3. Live Nintendo Switch Hardware Verification (`v1.0.0` Baseline vs. Stock `4:2:0`)

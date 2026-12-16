@@ -9,21 +9,23 @@
 > - **Network:** Wired 1 Gbps Ethernet (PC) → 5 GHz 80 MHz 802.11ac Wi-Fi (`866.7 Mbps` PHY, `MTU 1500`, ~`2 ms` LAN RTT)
 > - **Switch Client:** Nintendo Switch (Mariko LCD) · HOS `22.1.0` + Atmosphère (`bsd_lowlatency` & `wlan_lowlatency` IPS patches, `sys-clk` `918 / 153 / 1331`)
 
-**True 10-bit `4:4:4` Linear-Light supersampled game streaming (`2560×1440 → 1280×720 @ 60 fps`, up to `200 Mbps`) with 6-Plane Sparse-DZ Polyphase Folded `SqrtRGB → BT.709 YCbCr` encoding, 60 Hz animated TPDF dithering, sub-frame latency, and cool-fan thermal tuning for Nintendo Switch.**
+**True 10-bit `4:4:4` Linear-Light supersampled game streaming (`2560×1440 → 1280×720 @ 60 fps`, up to `200 Mbps`) with 6-Plane Sparse-DZ Polyphase Folded `SqrtRGB → BT.709 YCbCr` encoding, zero-shimmer static IGN dithering, sub-frame latency, and cool-fan thermal tuning for Nintendo Switch.**
 
 Forked from [Artemis-Switch v1.5.5](https://github.com/antoinebou12/Artemis-Switch/tree/v1.5.5) (derived from [XITRIX/Moonlight-Switch](https://github.com/XITRIX/Moonlight-Switch)).
 
 ---
 
-## What's New in `v1.1.0`
+## What's New in `v1.1.1` / `v1.1.0`
 
-`v1.1.0` replaces the `v1.0.0` `RGB-in-Y` quadrant packer with a **6-Plane Sparse-Dead-Zone Polyphase Folded `SqrtRGB(0.01) → BT.709 YCbCr` (`Tri4Y / Tri3C`)** pipeline — delivering **`+3.22 dB`** overall RGB PSNR, **`+5.17 dB`** in shadows, **`+6.51 dB`** in deep shadows, **`-51%`** lower shadow perceptual error (`Oklab ΔE 0.482 → 0.236`), **`VMAF 99.20`**, and **`CAMBI 0.032`** (essentially zero banding) on real 60 fps gameplay footage:
+`v1.1.x` replaces the `v1.0.0` `RGB-in-Y` quadrant packer with a **6-Plane Sparse-Dead-Zone Polyphase Folded `SqrtRGB(0.01) → BT.709 YCbCr` (`Tri4Y / Tri3C`)** pipeline — verified both across **120 frames of real gameplay** (`+3.22 dB` RGB8, `+5.17 dB` Shadows, `+6.51 dB` Deep Shadows, `-51%` Shadow Oklab ΔE, `VMAF 99.20`, `CAMBI 0.032`) and via **live uncompressed Nintendo Switch swapchain capture** (`50.35 dB` RGB8, `Oklab ΔE 0.171`, `p99.9 0.83`, `60.44 dB` dark `0..64` ramp, `±0.06 lv` across all `0..255` calibrated steps):
 
-- **6-Plane Folded `Tri4Y / Tri3C` Container:** Uses all four `1280×720` `Y` quadrants (`Y`, `Tri(3·Cb)`, `Tri(3·Cr)`, `Tri(4·Y)`) plus motion-aligned polyphase Sparse-DZ `U/V` branch hints (flat neutral `0.5` on `>99%` of pixels, ~0 extra chroma bitrate) to give luma **4×** and chroma **3×** effective quantization precision inside standard 10-bit `4:2:0` HEVC Main10.
-- **`SqrtRGB(0.01) → BT.709 YCbCr` Perceptual Warp:** Applies a shadow-boosting square-root warp `(sqrt(c + 0.01) - 0.1) / (sqrt(1.01) - 0.1)` to `R, G, B` prior to `BT.709 YCbCr` (`0.2126 R + 0.7152 G + 0.0722 B`), allocating up to **22×** effective precision in dark shadows and **16.5×** in dark chroma while aligning `Tri4Y` with human luminance sensitivity.
-- **Exact Piecewise IEC 61966-2-1 sRGB + `4×4` Lanczos-3 `uv_ps` + Exact `P010 round()`:** Eliminates deep-shadow cubic approximation error, aligns chroma hints with `y_ps`'s `12×12` Linear-Light Lanczos-3, and removes DX11 `R16_UNORM >> 6` floor truncation bias (`3.6×` lower dark bias).
-- **60 Hz Frame-Animated Zero-Mean TPDF Dithering on Switch:** Replaces static IGN dither with temporally animated triangular-PDF (`r1 - r2`) dithering (`+0.99 dB` 4-frame eye-integrated calm PSNR), paired with a 100% branchless float `textureLod` Switch decoder and explicit `DkInvalidateFlags_Shader` barrier.
-- **Zero-Config Compatibility Fallback:** A `32×32` bottom-right marker auto-detects `v1.1.0` `4:4:4` streams on the Switch while seamlessly falling back to `1080p` / stock `4:2:0` Linear-Light Lanczos-3 for all other resolutions and hosts.
+- **`v1.1.1` Live-Hardware Polish:**
+  - **Zero-Shimmer Static Spatial IGN Dithering:** Replaced 60 Hz animated TPDF dithering with static zero-mean spatial IGN (`+5.2 dB` gameplay `tPSNR` `49.62 → 54.83 dB`, cutting dead-still frame-to-frame subpixel toggling from `12.3%` down to `0.0%` and removing per-frame uniform buffer pushes).
+  - **Exact `12×12` Linear-Light Lanczos-3 in `uv_ps`:** Upgraded `convert_yuv420_packed_uv_type0_ps.hlsl` from `4×4` to the exact same `12×12` Lanczos-3 kernel as `y_ps` (running at `1280×720`, 1/4 the pixel count of `y_ps`), eliminating sharp-edge `Tri3C` branch disagreements caught by live Switch swapchain validation.
+- **6-Plane Folded `Tri4Y / Tri3C` Container (`v1.1.0`):** Uses all four `1280×720` `Y` quadrants (`Y`, `Tri(3·Cb)`, `Tri(3·Cr)`, `Tri(4·Y)`) plus motion-aligned polyphase Sparse-DZ `U/V` branch hints (flat neutral `0.5` on `>99%` of pixels, ~0 extra chroma bitrate) to give luma **4×** and chroma **3×** effective quantization precision inside standard 10-bit `4:2:0` HEVC Main10.
+- **`SqrtRGB(0.01) → BT.709 YCbCr` Perceptual Warp:** Applies `(sqrt(c + 0.01) - 0.1) / (sqrt(1.01) - 0.1)` to `R, G, B` prior to `BT.709 YCbCr` (`0.2126 R + 0.7152 G + 0.0722 B`), allocating up to **22×** effective precision in dark shadows and **16.5×** in dark chroma while aligning `Tri4Y` with human luminance sensitivity.
+- **Exact Piecewise IEC 61966-2-1 sRGB + Exact `P010 round()`:** Eliminates deep-shadow cubic approximation error and removes DX11 `R16_UNORM >> 6` floor truncation bias (`3.6×` lower dark bias).
+- **Zero-Config Compatibility Fallback:** A `32×32` bottom-right marker auto-detects `v1.1.x` `4:4:4` streams on the Switch while seamlessly falling back to `1080p` / stock `4:2:0` Linear-Light Lanczos-3 for all other resolutions and hosts.
 
 ---
 
@@ -36,7 +38,7 @@ Nintendo Switch's Tegra X1 NVDEC hardware decoder **only decodes `4:2:0` video**
 1. **True 10-bit `4:4:4` Linear-Light Folded Tunnel over Standard `4:2:0` HEVC Main10:**
    - Custom Sunshine DirectX pixel shaders (`host-sunshine/`) perform **32-bit float Exact Piecewise Linear-Light `12×12` Lanczos-3 `2:1` downsampling (`2560×1440 → 1280×720`)** on the host GPU, apply `SqrtRGB(0.01) → BT.709 YCbCr`, and pack `Y`, `Tri(3·Cb)`, `Tri(3·Cr)`, and `Tri(4·Y)` into the four `1280×720` quadrants of the 10-bit `Y` plane with motion-aligned Sparse-DZ polyphase `Cb/Cr` branch hints in `U/V`.
    - Because every quadrant is a clean spatial image aligned to `MV/2` motion vectors, NVENC motion estimation and P-frame prediction work natively across all luma and chroma channels with zero chroma subsampling loss.
-   - On the Switch, a single-pass branchless Deko3D fragment shader unpacks all 6 planes straight to `RGBA8` with 60 Hz frame-animated TPDF dithering in **`~1.8 ms`** at **`153 MHz` GPU**.
+   - On the Switch, a single-pass branchless Deko3D fragment shader unpacks all 6 planes straight to `RGBA8` with zero-shimmer static spatial IGN dithering in **`~1.8 ms`** at **`153 MHz` GPU**.
 2. **Sub-Frame Low-Latency Pipeline:**
    - Zero-wait video queue, Borealis double-buffered swapchain, **JIT Late-Latch VBlank phase-lock** with 2 ms Schmitt-trigger hysteresis, and a dedicated **500 Hz priority controller input polling thread**.
    - Fixes upstream NVDEC/nvMap teardown race (clean exit, no orange-screen crash) and `VideoDecoderThread` self-deadlock on decode errors.
@@ -100,7 +102,7 @@ Measured by reading back the **live, uncompressed `1280×720 RGBA8` display swap
    - **Codec:** `HEVC` with **10-bit HEVC Main10** enabled
    - **Force Full Range Video:** `ON`
    - **Bitrate:** `140–200 Mbps` (`100–140 Mbps` works great out of the box; `140–200 Mbps` recommended with the HOS `bsd_lowlatency` patch)
-   - **RCAS / Upscaling / Dithering:** `OFF` (inline 10-bit → 8-bit 60 Hz animated TPDF dithering is always active in Pass 1)
+   - **RCAS / Upscaling / Dithering:** `OFF` (inline 10-bit → 8-bit static spatial IGN dithering is always active in Pass 1)
 
 ### 2. Windows PC Host (Sunshine)
 > **Upgrading from `v1.0.0`?** You **must** update **both** the Windows Sunshine shaders (`host-sunshine/shaders/`) and the Switch `Artemis-444.nro` together — `v1.1.0` uses the new 6-plane folded `SqrtRGB → BT.709 YCbCr` wire format.

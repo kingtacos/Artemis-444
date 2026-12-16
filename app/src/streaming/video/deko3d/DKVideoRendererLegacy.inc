@@ -1173,13 +1173,7 @@ void DKVideoRenderer::recordStaticCommands(AVFrame* frame) {
     displayTransformState.orientation[1] =
         useTiled444 ? 10.0f : (handheld::active ? 1.f : 0.f);
     if (useTiled444 && !needPostTarget && m_frame_10bit) {
-        static_assert(sizeof(Transformation) == sizeof(m_tiled444_transform_raw),
-                      "Transformation raw cache size mismatch");
-        static_assert(offsetof(Transformation, offset) + 3 * sizeof(float) ==
-                          15 * sizeof(float),
-                      "Transformation offset[3] index mismatch");
-        displayTransformState.offset[3] = 1.0f;
-        m_tiled444_direct_dither = true;
+        displayTransformState.offset[3] = 1.0f / 255.0f;
     }
     m_chroma_guide_requested = handheld::chromaGuide;
     m_linear_light_requested = handheld::linearLight;

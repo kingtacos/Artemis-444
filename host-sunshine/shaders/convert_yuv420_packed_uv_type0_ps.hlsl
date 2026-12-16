@@ -15,8 +15,13 @@ cbuffer color_matrix_cbuffer : register(b0) {
 
 #include "include/base_vs_types.hlsl"
 
-// Exact normalized inner-4 Lanczos-3 2:1 kernel (matches y_ps main lobe with zero overshoot)
-static const float kL3_4[4] = { 0.11643535, 0.38356465, 0.38356465, 0.11643535 };
+// Exact 12-tap Linear-Light Lanczos-3 2:1 kernel (bit-identical to y_ps so Tri3C
+// branch hints never disagree with y_ps on sharp saturated color edges).
+static const float kL3[12] = {
+     0.0036891354,  0.0150561427, -0.0339986315, -0.0666373178,
+     0.1355052841,  0.4463853870,  0.4463853870,  0.1355052841,
+    -0.0666373178, -0.0339986315,  0.0150561427,  0.0036891354
+};
 
 // Exact IEC 61966-2-1 piecewise sRGB <-> Linear-Light transfer (matches y_ps)
 float3 srgbToLin3(float3 c) {
@@ -65,19 +70,19 @@ float2 main_ps(vertex_t input) : SV_Target
         int bx = qx * 2;
         int by = qy * 2;
 
-        // 4x4 Linear-Light Lanczos-3 main-lobe downsample (16 L1-hit loads; aligns
-        // Tri3C branch hints tightly with y_ps's 12x12 Lanczos-3 on sharp color edges).
+        // Exact 12x12 Linear-Light Lanczos-3 downsample (bit-identical to y_ps; runs at
+        // 1280x720 = 1/4 pixel count of y_ps, eliminating sharp-edge Tri3C branch flips).
         float3 lin = float3(0.0, 0.0, 0.0);
-        [unroll]
-        for (int ty = 0; ty < 4; ++ty) {
-            int sy = clamp(by + ty - 1, 0, 1439);
+        [loop]
+        for (int ty = 0; ty < 12; ++ty) {
+            int sy = clamp(by + ty - 5, 0, 1439);
             float3 rowAcc = float3(0.0, 0.0, 0.0);
-            [unroll]
-            for (int tx = 0; tx < 4; ++tx) {
-                int sx = clamp(bx + tx - 1, 0, 2559);
-                rowAcc += srgbToLin3(image.Load(int3(sx, sy, 0)).rgb) * kL3_4[tx];
+            [loop]
+            for (int tx = 0; tx < 12; ++tx) {
+                int sx = clamp(bx + tx - 5, 0, 2559);
+                rowAcc += srgbToLin3(image.Load(int3(sx, sy, 0)).rgb) * kL3[tx];
             }
-            lin += rowAcc * kL3_4[ty];
+            lin += rowAcc * kL3[ty];
         }
         float3 rgb = sqrtRgbFwd(linToSrgb3(lin));
         float yVal = saturate(0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b);

@@ -411,17 +411,11 @@ void main()
         vec3 rgbT  = rgbW * 0.90498756 + 0.1;
         vec3 rgb   = clamp(rgbT * rgbT - 0.01, 0.0, 1.0);
         if (u.offset.w > 0.0) {
-            // Frame-animated zero-mean TPDF (triangular PDF) 10-bit -> 8-bit dither.
-            // offset.w >= 1.0 carries 1 + (frameIdx & 63) for temporal animation at 1/255 amp.
-            float isAnim = step(0.5, u.offset.w);
-            float amp = mix(u.offset.w, 1.0 / 255.0, isAnim);
-            float fidx = u.offset.w * isAnim;
-            vec2 pD = gl_FragCoord.xy + 5.588238 * fidx;
-            float r1 = fract(52.9829189 * fract(dot(pD, vec2(0.06711056, 0.00583715))));
-            float r2 = fract(52.9829189 * fract(dot(pD + vec2(17.0, 31.0), vec2(0.06711056, 0.00583715))));
-            float n = r1 - r2;
+            // Static zero-mean spatial IGN 10-bit -> 8-bit dither (eliminates 8-bit
+            // display banding with 0% frame-to-frame temporal shimmer on still scenes).
+            float n = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5;
             vec3 endMask = step(vec3(1e-5), rgb) * step(rgb, vec3(1.0 - 1e-5));
-            rgb = clamp(rgb + (amp * n) * endMask, 0.0, 1.0);
+            rgb = clamp(rgb + (u.offset.w * n) * endMask, 0.0, 1.0);
         }
         outColor = vec4(rgb, 1.0);
         return;

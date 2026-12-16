@@ -59,7 +59,7 @@ In Artemis-444 → **Settings**:
 - **Bitrate:** `140–200 Mbps` (`100–140 Mbps` works great out of the box; `140–200 Mbps` recommended with the HOS Wi-Fi/BSD patches below)
 - **Force Full Range Video:** `ON`
 - **Low Latency Pacing:** `ON`
-- **RCAS / Upscaling / Dithering:** `OFF` (Pass 1 already includes inline 10-bit → 8-bit 60 Hz animated TPDF dithering; enabling RCAS adds an unnecessary 2nd GPU pass)
+- **RCAS / Upscaling / Dithering:** `OFF` (Pass 1 already includes inline 10-bit → 8-bit static spatial IGN dithering; enabling RCAS adds an unnecessary 2nd GPU pass)
 
 In the **In-Game Overlay → Options → Artemis Settings**:
 - **True 4:4:4 RGB / Lanczos-3:** `ON`

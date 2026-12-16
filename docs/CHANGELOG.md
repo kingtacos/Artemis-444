@@ -4,6 +4,17 @@ Full catalog of all changes compared to upstream **[Artemis-Switch v1.5.5](https
 
 ---
 
+## v1.1.1 — Live Switch Hardware Validation Fixes (`+5.2 dB` Temporal Stability & Exact `12×12` `uv_ps`)
+
+Targeted follow-up from live uncompressed Switch swapchain readback (`dkCmdBufCopyImageToBuffer`) and 120-frame temporal stability auditing:
+
+- **Zero-Shimmer Static Spatial IGN Dither (`texture_fsh.glsl`, `DKVideoRendererLegacy.inc`):**
+  - Switched Mode `10.0` inline 10-bit → 8-bit dither from 60 Hz frame-animated TPDF back to static zero-mean spatial IGN (`offset[3] = 1.0f / 255.0f`), raising static gameplay `tPSNR` by **`+5.21 dB`** (`49.62 → 54.83 dB`), dark `tPSNR` by **`+5.12 dB`** (`49.38 → 54.50 dB`), eliminating `12.3%`/frame subpixel toggling on dead-still scenes, and removing per-frame `pushConstants` + shader cache invalidations in `bindCurrentTarget()`.
+- **Exact `12×12` Linear-Light Lanczos-3 in `uv_ps` (`convert_yuv420_packed_uv_type0_ps.hlsl`):**
+  - Upgraded `uv_ps` from `4×4` main-lobe Lanczos-3 to the exact same `12×12` Linear-Light Lanczos-3 kernel as `y_ps` (at `1280×720`, 1/4 the pixel count of `y_ps`), eliminating sharp saturated color-edge `Tri3C` branch disagreements caught by live Switch swapchain capture.
+
+---
+
 ## v1.1.0 — 6-Plane Folded `SqrtRGB → BT.709 YCbCr` Pipeline & 60 Hz TPDF Dither
 
 Replaces the `v1.0.0` `RGB-in-Y` quadrant layout with a **6-Plane Sparse-Dead-Zone Polyphase Folded `SqrtRGB(0.01) → BT.709 YCbCr` (`Tri4Y / Tri3C`)** pipeline, yielding **`+3.22 dB`** RGB8 PSNR, **`+5.17 dB`** in shadows, **`+6.51 dB`** in deep shadows, **`-51%`** Shadow Oklab ΔE (`0.482 → 0.236`), **`-57%`** `p99.9` Oklab ΔE (`3.22 → 1.40`), **`VMAF 99.20`**, and **`CAMBI 0.032`** on real 120-frame `60 fps` gameplay footage.
