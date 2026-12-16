@@ -4,24 +4,54 @@ Full catalog of all changes compared to upstream **[Artemis-Switch v1.5.5](https
 
 ---
 
-## 1. True 10-bit `4:4:4` Linear-Light RGB Pipeline
+## v1.1.0 — 6-Plane Folded `SqrtRGB → BT.709 YCbCr` Pipeline & 60 Hz TPDF Dither
+
+Replaces the `v1.0.0` `RGB-in-Y` quadrant layout with a **6-Plane Sparse-Dead-Zone Polyphase Folded `SqrtRGB(0.01) → BT.709 YCbCr` (`Tri4Y / Tri3C`)** pipeline, yielding **`+3.22 dB`** RGB8 PSNR, **`+5.17 dB`** in shadows, **`+6.51 dB`** in deep shadows, **`-51%`** Shadow Oklab ΔE (`0.482 → 0.236`), **`-57%`** `p99.9` Oklab ΔE (`3.22 → 1.40`), **`VMAF 99.20`**, and **`CAMBI 0.032`** on real 120-frame `60 fps` gameplay footage.
 
 ### Windows Sunshine Host (`host-sunshine/`)
 - **`shaders/convert_yuv420_planar_y_ps.hlsl`**:
-  - Activates strictly on exact `1:1` `2560×1440` SDR 10-bit streams (`srcW == 2560 && srcH == 1440 && |ddx - 1| < 0.01 && |ddy - 1| < 0.01`); all other resolutions/clients fall through to stock Sunshine behavior.
-  - Performs **32-bit float Linear-Light 12×12 Lanczos-3 `2:1` downsampling** (`2560×1440 → 1280×720`) per RGB channel and tiles the result into the 10-bit `Y` luma plane:
-    - Top-Left (`0..1279, 0..719`): **Green**
-    - Top-Right (`1280..2559, 0..719`): **Red**
-    - Bottom-Left (`0..1279, 720..1439`): **Blue**
-    - Bottom-Right (`1280..2559, 720..1439`): **Black (`0`)**
+  - Upgraded from `v1.0.0` `G/R/B/Black` quadrants to **6-Plane Folded `Tri4Y / Tri3C`**:
+    - Top-Left (`0..1279, 0..719`): **`SqrtRGB(0.01)` BT.709 `Y`** (`0.2126 R + 0.7152 G + 0.0722 B`)
+    - Top-Right (`1280..2559, 0..719`): **`Tri(3 · Cb01)`** (`Cb01 = (B - Y) / 1.8556 + 0.5`)
+    - Bottom-Left (`0..1279, 720..1439`): **`Tri(3 · Cr01)`** (`Cr01 = (R - Y) / 1.5748 + 0.5`)
+    - Bottom-Right (`1280..2559, 720..1439`): **`Tri(4 · Y)`** + `32×32` bottom-right auto-detect `X` marker
+  - Restored **exact IEC 61966-2-1 piecewise `sRGB ↔ Linear-Light`** transfer before and after `12×12` Linear-Light Lanczos-3 (eliminates deep-shadow `< 0.05` cubic polynomial error).
+  - Added **`SqrtRGB(0.01)` shadow warp** (`(sqrt(c + 0.01) - 0.1) / (sqrt(1.01) - 0.1)`) prior to `BT.709 YCbCr`, giving up to **22×** dark luma precision and **16.5×** dark chroma precision with zero gamut clipping.
+  - Added **exact `P010` nearest-integer `round()`** (`if (range_y.x < 0.5) y = round(y);`) to eliminate DX11 `R16_UNORM >> 6` floor truncation bias (`3.6×` lower dark truncation bias).
 - **`shaders/convert_yuv420_packed_uv_type0_ps.hlsl`**:
-  - Emits perfectly flat neutral `Cb/Cr` (`0.5, 0.5`) on `1:1 2560×1440` streams so HEVC spends zero bitrate coding unused `4:2:0` chroma.
-- **`toggle_444.ps1`**: One-command Windows installer/uninstaller with automatic `.stock.bak` backups and `SunshineService` restart.
-- **`sunshine.conf.example`**: Tuned NVENC configuration (`nvenc_preset = 6`, `nvenc_twopass = full_res`, `nvenc_spatial_aq = enabled`, `fec_percentage = 10`, `nvenc_vbv_increase = 30`).
+  - Packs **motion-aligned `640×360` polyphase Sparse-DZ branch hints** for `Cb` (`U`) and `Cr` (`V`) directly beneath the four `Y` quadrants so HEVC `MV/2` motion compensation matches 1:1.
+  - Exact flat neutral `0.5` everywhere inside `[0.38, 0.62]` (`>99%` of game pixels → ~0 extra chroma bitrate).
+  - Upgraded from `2×2` box to **`4×4` Linear-Light Lanczos-3 main-lobe downsampling** + exact piecewise sRGB + `SqrtRGB(0.01) → BT.709` + exact `P010` `round()`.
+  - Fixed `P010` `range_uv` scaling using native `color_vec_u.z` / `color_vec_v.x` half-spans so full-range and limited-range 8-bit/10-bit code spaces map identically.
+- **`sunshine.conf.example`**:
+  - Updated to validated `v1.1.0` NVENC profile: `nvenc_preset = 7`, `nvenc_twopass = full_res`, `nvenc_spatial_aq = disabled`, `fec_percentage = 5`, `nvenc_vbv_increase = 150`.
 
 ### Nintendo Switch Deko3D Video Pipeline (`app/src/streaming/video/deko3d/`)
 - **`texture_fsh.glsl` → `resources/shaders/texture_fsh.dksh`**:
-  - **Mode `10.0` (Single-Pass True 10-bit `4:4:4` RGB Unpacker):** Direct `texelFetch` from the `G/R/B` quadrants of the 10-bit P010 `Y` plane straight to `RGBA8` swapchain with inline Interleaved Gradient Noise (IGN) dithering (`~1.8 ms` @ `153 MHz` GPU).
+  - Rewrote **Mode `10.0`** to unpack all 6 planes (`Y`, `Tri(3·Cb)`, `Tri(3·Cr)`, `Tri(4·Y)`, and polyphase `plane1` `Cb/Cr` hints) using pure-float `textureLod(plane1, ...)` and 100% branchless `triInv4`, `sparseHint3ToEst`, and `triInv3Pure` (eliminating Tegra X1 `XMAD`/divergent-branch codegen issues).
+  - Inverts `BT.709 YCbCr` → `SqrtRGB(0.01)⁻¹` (`clamp((rgbW * 0.90498756 + 0.1)^2 - 0.01, 0.0, 1.0)`) with seamless fallback inside the `32×32` bottom-right auto-detect marker.
+  - Upgraded inline 10-bit → 8-bit dither in Mode `10.0` from static IGN to **60 Hz frame-animated zero-mean TPDF (`r1 - r2`)** (`+0.21 dB` single-frame RGB8, `+0.26 dB` Deep Shadows, `+0.99 dB` 4-frame eye-integrated calm PSNR).
+- **`DKVideoRenderer.hpp`, `DKVideoRendererLegacy.inc`**:
+  - Added per-frame animated dither counter (`m_tiled444_dither_frame`, `offset[3] = 1.0f + (frame & 63)`) updated in `bindCurrentTarget()` when `directDraw && m_tiled444_direct_dither`.
+  - Added explicit `DkInvalidateFlags_Shader` barrier and `alpha = 1.0` clear in `drawDecodePass` to ensure clean `plane1` visibility across frames.
+
+---
+
+## v1.0.0 — Initial `Artemis-444` Release
+
+### 1. True 10-bit `4:4:4` Linear-Light RGB Pipeline
+
+#### Windows Sunshine Host (`host-sunshine/`)
+- **`shaders/convert_yuv420_planar_y_ps.hlsl`**:
+  - Activates strictly on exact `1:1` `2560×1440` SDR 10-bit streams (`srcW == 2560 && srcH == 1440 && |ddx - 1| < 0.01 && |ddy - 1| < 0.01`); all other resolutions/clients fall through to stock Sunshine behavior.
+  - Performs **32-bit float Linear-Light 12×12 Lanczos-3 `2:1` downsampling** (`2560×1440 → 1280×720`) per RGB channel and tiles the result into the 10-bit `Y` luma plane (`G` TL, `R` TR, `B` BL, `0` BR).
+- **`shaders/convert_yuv420_packed_uv_type0_ps.hlsl`**:
+  - Emits flat neutral `Cb/Cr` (`0.5, 0.5`) on `1:1 2560×1440` streams.
+- **`toggle_444.ps1`**: One-command Windows installer/uninstaller with automatic `.stock.bak` backups and `SunshineService` restart.
+
+#### Nintendo Switch Deko3D Video Pipeline (`app/src/streaming/video/deko3d/`)
+- **`texture_fsh.glsl` → `resources/shaders/texture_fsh.dksh`**:
+  - **Mode `10.0` (Single-Pass True 10-bit `4:4:4` Unpacker):** Direct `texelFetch` straight to `RGBA8` swapchain (`~1.8 ms` @ `153 MHz` GPU).
   - **Fallback Mode (`1080p` / non-`4:4:4` streams):** 2-pass separable `R16F` **Linear-Light Lanczos-3** luma downscaler with zero-SFU Chilliant cubic `sRGB ↔ Linear` polynomial (avoiding `11.2 ms` Tegra X1 `pow()` stalls) + **4-tap Catmull-Rom Type-0 Left chroma** resampling.
   - Corrected BT.709 / P010 10-bit color range & chroma siting, plus HDR `PQ` (`AVCOL_TRC_SMPTE2084`) auto-tone-mapping fallback.
 - **`DKVideoRenderer.cpp`, `DKVideoRenderer.hpp`, `DKVideoRendererLegacy.inc`**:
@@ -30,9 +60,7 @@ Full catalog of all changes compared to upstream **[Artemis-Switch v1.5.5](https
   - GPU pass timestamp instrumentation (`handheld::Timing`) without per-frame CPU stalls.
   - Fixed NVDEC / `nvMap` teardown order on exit to eliminate the Switch orange-screen crash when closing a stream.
 
----
-
-## 2. Sub-Frame Latency & Input Responsiveness
+### 2. Sub-Frame Latency & Input Responsiveness
 
 - **Zero-Wait Video Queue (`AVFrameHolder.cpp`, `AVFrameHolder.hpp`)**:
   - Eliminated unnecessary frame buffering delay while tracking underflow, overflow, and pacing stats accurately.
@@ -47,9 +75,7 @@ Full catalog of all changes compared to upstream **[Artemis-Switch v1.5.5](https
   - Enabled HEVC/AVC **Reference Frame Invalidation (RFI)** and 1-slice decode on Switch (`MoonlightSessionLegacy.inc`, `FFmpegVideoDecoder.cpp`).
   - Fixed upstream `VideoDecoderThread` self-deadlock on decode errors (clean flush + `DR_NEED_IDR`).
 
----
-
-## 3. High-Bitrate Switch Networking (`140 Mbps` Wi-Fi)
+### 3. High-Bitrate Switch Networking (`140–200 Mbps` Wi-Fi)
 
 - **Bitrate Cap & Decoder Buffer (`BitrateSteps.cpp`, `FFmpegVideoDecoder.cpp`)**:
   - Raised Switch bitrate cap to **`200 Mbps`** (added `80–200 Mbps` presets) and bumped compressed frame decode buffer to **4 MB** for high-bitrate 10-bit 1440p IDR frames.
@@ -62,9 +88,7 @@ Full catalog of all changes compared to upstream **[Artemis-Switch v1.5.5](https
   - `bsd_lowlatency/82E8F5E56B40BA17D4373EAEA0A85303126661A2.ips` (`SHA-256: 73e51a05...`): Raises FreeBSD `net.isr.defaultqlimit` from `256 → 1024` + adds packed-batch UDP `recv` IPC handler.
   - `wlan_lowlatency/CB93DC8123432C1C14269C6817B2F29CE4008525.ips` (`SHA-256: 3e25dcc2...`): Forces `WLC_SET_PM = 0` while awake to eliminate Wi-Fi beacon sleep jitter spikes.
 
----
-
-## 4. Thermal-Aware NVDEC DFS & Clean UI
+### 4. Thermal-Aware NVDEC DFS & Clean UI
 
 - **Closed-Loop Thermal NVDEC DFS (`HandheldFilter.hpp`)**:
   - Replaces static `979.2 MHz` NVDEC max-clock pinning with adaptive scaling targeted to the **`384–716.8 MHz` efficiency knee** (step up `> 8.0 ms`, step down `< 6.0 ms`, emergency `844.8 MHz` only if `> 10.5 ms`), keeping Tegra X1 off the high-voltage fan cliff.

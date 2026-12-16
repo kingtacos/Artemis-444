@@ -289,6 +289,53 @@ vec3 pqToSdr(vec3 pq) {
     return mix(lo, hi, step(vec3(0.0031308), mapped));
 }
 
+// Branchless 4x folded triangle-wave inverse (base Y + BR Tri(4*Y))
+float triInv4(float base, float tri) {
+    tri = clamp(tri, 0.0, 1.0);
+    float c0 = tri * 0.25;
+    float c1 = (2.0 - tri) * 0.25;
+    float c2 = (2.0 + tri) * 0.25;
+    float c3 = (4.0 - tri) * 0.25;
+    float d0 = abs(c0 - base);
+    float d1 = abs(c1 - base);
+    float d2 = abs(c2 - base);
+    float d3 = abs(c3 - base);
+    float w1 = step(d1, d0);
+    float best = mix(c0, c1, w1);
+    float bd = mix(d0, d1, w1);
+    float w2 = step(d2, bd);
+    best = mix(best, c2, w2);
+    bd = mix(bd, d2, w2);
+    best = mix(best, c3, step(d3, bd));
+    float distFold = min(tri, 1.0 - tri);
+    float w = 16.0 * clamp(distFold * 25.0, 0.0, 1.0);
+    return clamp((base + w * best) / (1.0 + w), 0.0, 1.0);
+}
+
+// Branchless sparse dead-zoned polyphase branch hint -> segment center estimate for Tri(3*C)
+float sparseHint3ToEst(float h) {
+    float s0 = 0.16666667 + h * (0.16666667 / 0.32);
+    float s1 = 0.33333333 + (h - 0.32) * (0.33333333 / 0.36);
+    float s2 = 0.66666667 + (h - 0.68) * (0.16666667 / 0.32);
+    return mix(mix(s0, s1, step(0.32, h)), s2, step(0.68, h));
+}
+
+// Branchless 3x folded triangle-wave inverse (pure VIP-Y precision, zero chroma-QP noise)
+float triInv3Pure(float hintEst, float tri) {
+    tri = clamp(tri, 0.0, 1.0);
+    float c0 = tri * (1.0 / 3.0);
+    float c1 = (2.0 - tri) * (1.0 / 3.0);
+    float c2 = (2.0 + tri) * (1.0 / 3.0);
+    float d0 = abs(c0 - hintEst);
+    float d1 = abs(c1 - hintEst);
+    float d2 = abs(c2 - hintEst);
+    float w1 = step(d1, d0);
+    float best = mix(c0, c1, w1);
+    float bd = mix(d0, d1, w1);
+    best = mix(best, c2, step(d2, bd));
+    return clamp(best, 0.0, 1.0);
+}
+
 void main()
 {
     // uv_data = (cropOriginXY / frameSize, frameSize / cropSize).
@@ -321,20 +368,60 @@ void main()
         return;
     }
 
-    // Mode 10.0: Single-pass Tier 2 True 10-bit 4:4:4 Linear-Light RGB unpacker.
-    // Reads G from TL (0..1279,0..719), R from TR (1280..2559,0..719), B from BL (0..1279,720..1439).
+    // Mode 10.0: Single-pass True 10-bit 4:4:4 6-Plane Sparse-DZ Polyphase Folded BT.709 YCbCr unpacker.
+    //   TL (0..1279,   0..719)  = SqrtRGB Y
+    //   TR (1280..2559,0..719)  = Tri(3 * Cb01)
+    //   BL (0..1279, 720..1439) = Tri(3 * Cr01)
+    //   BR (1280..2559,720..1439)= Tri(4 * Y) (except 32x32 auto-detect X marker at bottom-right)
+    //   plane1 (1280x720 UV)    = Motion-aligned polyphase Sparse-DZ branch hints for Cb & Cr
     if (u.orientation.y > 9.5) {
         float scaleY = u.yuvmat[0][0];
         float offY = u.offset.x;
+        float scaleUV = (offY > 0.01) ? (scaleY * (219.0 / 224.0)) : scaleY;
+
         ivec2 p = clamp(ivec2(uv * vec2(1280.0, 720.0)), ivec2(0), ivec2(1279, 719));
-        float gRaw = texelFetch(plane0, p, 0).r;
-        float rRaw = texelFetch(plane0, ivec2(p.x + 1280, p.y), 0).r;
-        float bRaw = texelFetch(plane0, ivec2(p.x, p.y + 720), 0).r;
-        vec3 rgb = clamp((vec3(rRaw, gRaw, bRaw) - offY) * scaleY, 0.0, 1.0);
+        float yRaw     = texelFetch(plane0, p, 0).r;
+        float cbTriRaw = texelFetch(plane0, ivec2(p.x + 1280, p.y), 0).r;
+        float crTriRaw = texelFetch(plane0, ivec2(p.x, p.y + 720), 0).r;
+        float yTriRaw  = texelFetch(plane0, ivec2(p.x + 1280, p.y + 720), 0).r;
+
+        // Polyphase motion-aligned plane1 coordinate using pure float/textureLod (no integer multiply)
+        vec2 fp        = vec2(p);
+        vec2 halfP     = floor(fp * 0.5);
+        vec2 oddP      = fp - halfP * 2.0;
+        vec2 uvCoord   = (halfP + oddP * vec2(640.0, 360.0) + 0.5) * vec2(1.0 / 1280.0, 1.0 / 720.0);
+        vec2 uvRaw     = textureLod(plane1, uvCoord, 0.0).rg;
+
+        vec4 yP = clamp((vec4(yRaw, cbTriRaw, crTriRaw, yTriRaw) - offY) * scaleY, 0.0, 1.0);
+        vec2 uvH = clamp((uvRaw - u.offset.yz) * scaleUV + 0.5, 0.0, 1.0);
+
+        // Preserve seamless fallback inside the 32x32 bottom-right auto-detect X marker,
+        // unpack BT.709 YCbCr in SqrtRGB(e=0.01) space, then invert RGB = (rgbW * span + 0.1)^2 - 0.01.
+        float isMarker = step(1247.5, fp.x) * step(687.5, fp.y);
+        float yVal = mix(triInv4(yP.x, yP.w), yP.x, isMarker);
+        float cb01 = triInv3Pure(sparseHint3ToEst(uvH.x), yP.y);
+        float cr01 = triInv3Pure(sparseHint3ToEst(uvH.y), yP.z);
+        float cb   = cb01 - 0.5;
+        float cr   = cr01 - 0.5;
+        vec3 rgbW  = clamp(vec3(
+            yVal + 1.5748 * cr,
+            yVal - 0.18732427 * cb - 0.46812427 * cr,
+            yVal + 1.8556 * cb
+        ), 0.0, 1.0);
+        vec3 rgbT  = rgbW * 0.90498756 + 0.1;
+        vec3 rgb   = clamp(rgbT * rgbT - 0.01, 0.0, 1.0);
         if (u.offset.w > 0.0) {
-            float n = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5;
+            // Frame-animated zero-mean TPDF (triangular PDF) 10-bit -> 8-bit dither.
+            // offset.w >= 1.0 carries 1 + (frameIdx & 63) for temporal animation at 1/255 amp.
+            float isAnim = step(0.5, u.offset.w);
+            float amp = mix(u.offset.w, 1.0 / 255.0, isAnim);
+            float fidx = u.offset.w * isAnim;
+            vec2 pD = gl_FragCoord.xy + 5.588238 * fidx;
+            float r1 = fract(52.9829189 * fract(dot(pD, vec2(0.06711056, 0.00583715))));
+            float r2 = fract(52.9829189 * fract(dot(pD + vec2(17.0, 31.0), vec2(0.06711056, 0.00583715))));
+            float n = r1 - r2;
             vec3 endMask = step(vec3(1e-5), rgb) * step(rgb, vec3(1.0 - 1e-5));
-            rgb = clamp(rgb + (u.offset.w * n) * endMask, 0.0, 1.0);
+            rgb = clamp(rgb + (amp * n) * endMask, 0.0, 1.0);
         }
         outColor = vec4(rgb, 1.0);
         return;

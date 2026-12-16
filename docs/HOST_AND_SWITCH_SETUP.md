@@ -1,6 +1,6 @@
 # Host & Nintendo Switch Setup Guide
 
-Step-by-step instructions to reproduce the full **Artemis-444** pipeline (`2560×1440 → 1280×720 @ 60 fps`, True 10-bit `4:4:4` Linear-Light RGB, `140 Mbps` Wi-Fi, whisper-quiet fans).
+Step-by-step instructions to reproduce the full **Artemis-444 `v1.1.0`** pipeline (`2560×1440 → 1280×720 @ 60 fps`, True 10-bit `4:4:4` 6-Plane Folded `SqrtRGB → BT.709 YCbCr`, `140–200 Mbps` Wi-Fi, whisper-quiet fans).
 
 ---
 
@@ -9,9 +9,11 @@ Step-by-step instructions to reproduce the full **Artemis-444** pipeline (`2560�
 ### Requirements
 - Windows 10/11 PC with **Sunshine** installed (wired Ethernet strongly recommended)
 - NVIDIA RTX GPU (tested on RTX 3080; any NVENC HEVC 10-bit GPU works)
-- A physical or virtual display (e.g. `Virtual Display Driver` / `ZakoHDR`) capable of **`2560×1440 @ 60 Hz`** with **Windows HDR turned OFF** for SDR 10-bit `4:4:4` RGB.
+- A physical or virtual display (e.g. `Virtual Display Driver` / `ZakoHDR`) capable of **`2560×1440 @ 60 Hz`** with **Windows HDR turned OFF** for SDR 10-bit `4:4:4`.
 
-### Step A: Install the True 10-bit `4:4:4` RGB Shaders
+### Step A: Install the True 10-bit `4:4:4` Shaders
+> **Upgrading from `v1.0.0`?** You **must** install both the new `v1.1.0` host shaders and the new `v1.1.0` Switch `Artemis-444.nro` together.
+
 1. Open an **Administrator PowerShell** window inside [`host-sunshine/`](../host-sunshine/).
 2. Run:
    ```powershell
@@ -28,14 +30,15 @@ Step-by-step instructions to reproduce the full **Artemis-444** pipeline (`2560�
 Merge [`host-sunshine/sunshine.conf.example`](../host-sunshine/sunshine.conf.example) into `C:\Program Files\Sunshine\config\sunshine.conf` and restart `SunshineService`:
 
 ```ini
-nvenc_preset = 6
+nvenc_preset = 7
 nvenc_twopass = full_res
-nvenc_spatial_aq = enabled
-fec_percentage = 10
-nvenc_vbv_increase = 30
+nvenc_spatial_aq = disabled
+fec_percentage = 5
+nvenc_vbv_increase = 150
 ```
 
-- **Tip:** Disable in-game **Film Grain**, **Chromatic Aberration**, and **Motion Blur** — artificial film grain burns encoder bitrate without adding detail.
+- **Why `nvenc_spatial_aq = disabled`?** Spatial AQ pulls bits away from high-variance blocks, which degrades folded `Tri4Y / Tri3C` triangle-wave planes (`-0.16` to `-0.23 dB` in shadows). Disabling SAQ improves both overall and dark-scene quality.
+- **Tip:** Disable in-game **Film Grain**, **Chromatic Aberration**, and **Motion Blur** — artificial film grain burns encoder bitrate without adding real detail.
 
 ---
 
@@ -46,17 +49,17 @@ nvenc_vbv_increase = 30
    - Completely isolated from stock `/switch/Artemis-Switch/` (does not overwrite stock settings or pairing keys).
    - If upgrading from an earlier `Artemis-Lanczos` build, it automatically reads your existing `/switch/Artemis-Lanczos/settings.json` so you do not need to re-pair.
 2. Launch in **full-memory title mode** (hold `R` while launching a title) or via a **Home Screen forwarder**.
-   - **Important (Forwarder Core Count):** Build your Home Screen forwarder with **3 cores (default)** — do **not** enable 4-core unlock! Keeping Core 3 free allows HOS `bsdsockets` and the Wi-Fi driver to service `140 Mbps` UDP bursts without contention.
+   - **Important (Forwarder Core Count):** Build your Home Screen forwarder with **3 cores (default)** — do **not** enable 4-core unlock! Keeping Core 3 free allows HOS `bsdsockets` and the Wi-Fi driver to service `140–200 Mbps` UDP bursts without contention.
 
 ### Step B: Configure In-App Stream Settings
 In Artemis-444 → **Settings**:
 - **Resolution:** `2560×1440`
 - **FPS:** `60`
 - **Video Codec:** `HEVC (H.265)`
-- **Bitrate:** `100 Mbps` (or up to **`140 Mbps`** after installing the HOS Wi-Fi/BSD patches below)
+- **Bitrate:** `140–200 Mbps` (`100–140 Mbps` works great out of the box; `140–200 Mbps` recommended with the HOS Wi-Fi/BSD patches below)
 - **Force Full Range Video:** `ON`
 - **Low Latency Pacing:** `ON`
-- **RCAS / Upscaling / Dithering:** `OFF` (Pass 1 already includes inline 10-bit → 8-bit IGN dithering; enabling RCAS adds an unnecessary 2nd GPU pass)
+- **RCAS / Upscaling / Dithering:** `OFF` (Pass 1 already includes inline 10-bit → 8-bit 60 Hz animated TPDF dithering; enabling RCAS adds an unnecessary 2nd GPU pass)
 
 In the **In-Game Overlay → Options → Artemis Settings**:
 - **True 4:4:4 RGB / Lanczos-3:** `ON`
@@ -66,7 +69,7 @@ In the **In-Game Overlay → Options → Artemis Settings**:
 
 ---
 
-## 3. Switch OS Wi-Fi & `bsdsockets` Tuning (For `100–140 Mbps` Zero-Drop Wi-Fi)
+## 3. Switch OS Wi-Fi & `bsdsockets` Tuning (For `140–200 Mbps` Zero-Drop Wi-Fi)
 
 ### A. Set MTU = 1500
 In Switch **System Settings → Internet → Internet Settings → [Your 5 GHz Wi-Fi] → Change Settings → MTU**, change from `1400` to **`1500`**.
@@ -110,8 +113,8 @@ docked_mem=1331
 ```
 
 Why these exact clocks?
-- **`918 MHz` CPU:** Lowest tested Mariko CPU step that handles `140 Mbps` bursts with `0` drops.
-- **`153 MHz` GPU:** Single-pass `4:4:4` RGB unpacker completes in `~1.8–2.0 ms` (GPU voltage already floors at `153 MHz`; `76 MHz` misses 60 fps).
+- **`918 MHz` CPU:** Lowest tested Mariko CPU step that handles `140–200 Mbps` bursts with `0` drops.
+- **`153 MHz` GPU:** Single-pass 6-plane `4:4:4` unpacker completes in `~1.8–2.0 ms` (GPU voltage already floors at `153 MHz`; `76 MHz` misses 60 fps).
 - **`1331 MHz` MEM:** Lowest valid Mariko handheld DRAM clock above `204 MHz` in upstream `sys-clk`.
 - **NVDEC:** Automatically scaled in-app by `NvdecDfs` (`384–716.8 MHz` knee), keeping the Switch fan near-silent.
 

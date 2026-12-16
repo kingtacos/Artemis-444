@@ -152,6 +152,9 @@ class DKVideoRenderer : public IVideoRenderer {
     bool m_chroma_guide_requested = false;
     bool m_linear_light_requested = true;
     bool m_tiled444_requested = true;
+    bool m_tiled444_direct_dither = false;
+    uint32_t m_tiled444_dither_frame = 0;
+    alignas(16) float m_tiled444_transform_raw[24] = {};
     bool m_dithering_enabled = false;
     bool m_upscaling_enabled = false;
 #ifdef SUPPORT_UPSCALING

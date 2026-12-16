@@ -1010,6 +1010,15 @@ bool DKVideoRenderer::bindCurrentTarget() {
     dk::ImageView colorView{*fb}, depthView{*depth};
     targetRing.begin(targetCmd);
     targetCmd.bindRenderTargets(&colorView, &depthView);
+    if (directDraw && m_tiled444_direct_dither && transformUniformBuffer) {
+        m_tiled444_transform_raw[15] =
+            1.0f + static_cast<float>(m_tiled444_dither_frame++ & 63u);
+        targetCmd.pushConstants(transformUniformBuffer.getGpuAddr(),
+                                transformUniformBuffer.getSize(), 0,
+                                sizeof(m_tiled444_transform_raw),
+                                m_tiled444_transform_raw);
+        targetCmd.barrier(DkBarrier_None, DkInvalidateFlags_Shader);
+    }
     queue.submitCommands(targetRing.end(targetCmd));
     return true;
 }
@@ -1017,6 +1026,7 @@ bool DKVideoRenderer::bindCurrentTarget() {
 void DKVideoRenderer::recordStaticCommands(AVFrame* frame) {
     directDraw = false;
     directSepPass2Cmdlist = 0;
+    m_tiled444_direct_dither = false;
     bool directSepRecorded = false;
     AVColorSpace colorSpace = AVCOL_SPC_UNSPECIFIED;
     bool colorFull = false;
@@ -1163,7 +1173,13 @@ void DKVideoRenderer::recordStaticCommands(AVFrame* frame) {
     displayTransformState.orientation[1] =
         useTiled444 ? 10.0f : (handheld::active ? 1.f : 0.f);
     if (useTiled444 && !needPostTarget && m_frame_10bit) {
-        displayTransformState.offset[3] = 1.0f / 255.0f;
+        static_assert(sizeof(Transformation) == sizeof(m_tiled444_transform_raw),
+                      "Transformation raw cache size mismatch");
+        static_assert(offsetof(Transformation, offset) + 3 * sizeof(float) ==
+                          15 * sizeof(float),
+                      "Transformation offset[3] index mismatch");
+        displayTransformState.offset[3] = 1.0f;
+        m_tiled444_direct_dither = true;
     }
     m_chroma_guide_requested = handheld::chromaGuide;
     m_linear_light_requested = handheld::linearLight;
@@ -1172,6 +1188,10 @@ void DKVideoRenderer::recordStaticCommands(AVFrame* frame) {
     const bool useLinearLight = m_linear_light_requested && !m_frame_pq;
     displayTransformState.orientation[2] = m_chroma_guide_requested ? 1.f : 0.f;
     displayTransformState.orientation[3] = m_frame_pq ? 1.f : 0.f;
+    if (m_tiled444_direct_dither) {
+        memcpy(m_tiled444_transform_raw, &displayTransformState,
+               sizeof(displayTransformState));
+    }
     handheld::is10Bit = m_frame_10bit;
     handheld::isPQ = m_frame_pq;
     handheld::timing = {};
@@ -1227,7 +1247,7 @@ void DKVideoRenderer::recordStaticCommands(AVFrame* frame) {
     };
 
     auto drawDecodePass = [&](const Transformation& transformState) {
-        cmdbuf.clearColor(0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, 0.0f);
+        cmdbuf.clearColor(0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, 1.0f);
         bindFullscreenState(fragmentShader);
         cmdbuf.bindTextures(DkStage_Fragment, 0,
                             dkMakeTextureHandle(lumaTextureId, 0));
@@ -1236,9 +1256,12 @@ void DKVideoRenderer::recordStaticCommands(AVFrame* frame) {
         cmdbuf.bindUniformBuffer(DkStage_Fragment, 0,
                                  transformUniformBuffer.getGpuAddr(),
                                  transformUniformBuffer.getSize());
-        cmdbuf.pushConstants(transformUniformBuffer.getGpuAddr(),
-                             transformUniformBuffer.getSize(), 0,
-                             sizeof(transformState), &transformState);
+        if (!m_tiled444_direct_dither) {
+            cmdbuf.pushConstants(transformUniformBuffer.getGpuAddr(),
+                                 transformUniformBuffer.getSize(), 0,
+                                 sizeof(transformState), &transformState);
+            cmdbuf.barrier(DkBarrier_None, DkInvalidateFlags_Shader);
+        }
         // Time only the conversion + resize draw, without waiting on this frame.
         if (timingRequested && passTimes)
             cmdbuf.reportCounter(DkCounter_Timestamp, passTimes.getGpuAddr());
