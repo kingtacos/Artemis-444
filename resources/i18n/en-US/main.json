@@ -465,6 +465,9 @@
             "screenshot": "Screenshot"
         },
         "deadzone": {
+            "anti_input_hint": "Anti-deadzone in percent (0-45, reduces game deadzone)",
+            "anti_stick_left": "Left stick anti-deadzone",
+            "anti_stick_right": "Right stick anti-deadzone",
             "input_hint": "Dead zone value in percent",
             "stick_left": "Left stick",
             "stick_right": "Right stick",

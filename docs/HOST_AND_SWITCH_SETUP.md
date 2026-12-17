@@ -1,6 +1,6 @@
 # Host & Nintendo Switch Setup Guide
 
-Step-by-step instructions to reproduce the full **Artemis-444 `v1.1.0`** pipeline (`2560×1440 → 1280×720 @ 60 fps`, True 10-bit `4:4:4` 6-Plane Folded `SqrtRGB → BT.709 YCbCr`, `140–200 Mbps` Wi-Fi, whisper-quiet fans).
+Step-by-step instructions to reproduce the full **Artemis-444 `v1.2.0`** pipeline (`2560×1440 → 1280×720 @ 60 fps`, True `4:4:4` 4-Plane `sRGB → BT.709 Tri2Y + S-Chroma`, `175–180 Mbps` zero-hitch Wi-Fi, 100 Hz handheld gyro, Joy-Con anti-deadzone, and whisper-quiet fans).
 
 ---
 
@@ -8,11 +8,12 @@ Step-by-step instructions to reproduce the full **Artemis-444 `v1.1.0`** pipelin
 
 ### Requirements
 - Windows 10/11 PC with **Sunshine** installed (wired Ethernet strongly recommended)
-- NVIDIA RTX GPU (tested on RTX 3080; any NVENC HEVC 10-bit GPU works)
-- A physical or virtual display (e.g. `Virtual Display Driver` / `ZakoHDR`) capable of **`2560×1440 @ 60 Hz`** with **Windows HDR turned OFF** for SDR 10-bit `4:4:4`.
+- NVIDIA RTX GPU (tested on RTX 3080; any NVENC HEVC 10-bit or H.264 GPU works)
+- A physical or virtual display (e.g. `Virtual Display Driver` / `ZakoHDR`) capable of **`2560×1440 @ 60 Hz`** with **Windows HDR turned OFF** for SDR `4:4:4`.
 
-### Step A: Install the True 10-bit `4:4:4` Shaders
-> **Upgrading from `v1.0.0`?** You **must** install both the new `v1.1.0` host shaders and the new `v1.1.0` Switch `Artemis-444.nro` together.
+### Step A: Install the True `4:4:4` (`Tri2Y + S-Chroma`) Shaders
+> [!WARNING]
+> **Upgrading from `v1.1.x` or `v1.0.0`?** You **must** install both the new `v1.2.0` host shaders and the new `v1.2.0` Switch `Artemis-444.nro` together — `v1.2.0` switches from 6-plane `SqrtRGB Tri4Y/3C` to 4-plane `sRGB → BT.709 Tri2Y + S-Chroma` (`Flat U/V = 0.5`).
 
 1. Open an **Administrator PowerShell** window inside [`host-sunshine/`](../host-sunshine/).
 2. Run:
@@ -37,7 +38,7 @@ fec_percentage = 5
 nvenc_vbv_increase = 150
 ```
 
-- **Why `nvenc_spatial_aq = disabled`?** Spatial AQ pulls bits away from high-variance blocks, which degrades folded `Tri4Y / Tri3C` triangle-wave planes (`-0.16` to `-0.23 dB` in shadows). Disabling SAQ improves both overall and dark-scene quality.
+- **Why `nvenc_spatial_aq = disabled`?** Spatial AQ pulls bits away from high-variance blocks, which degrades folded `Tri2Y` triangle-wave planes. Disabling SAQ improves both overall and dark-scene quality.
 - **Tip:** Disable in-game **Film Grain**, **Chromatic Aberration**, and **Motion Blur** — artificial film grain burns encoder bitrate without adding real detail.
 
 ---
@@ -51,21 +52,26 @@ nvenc_vbv_increase = 150
 2. Launch in **full-memory title mode** (hold `R` while launching a title) or via a **Home Screen forwarder**.
    - **Important (Forwarder Core Count):** Build your Home Screen forwarder with **3 cores (default)** — do **not** enable 4-core unlock! Keeping Core 3 free allows HOS `bsdsockets` and the Wi-Fi driver to service `140–200 Mbps` UDP bursts without contention.
 
-### Step B: Configure In-App Stream Settings
+### Step B: Configure In-App Stream & Control Settings
 In Artemis-444 → **Settings**:
 - **Resolution:** `2560×1440`
 - **FPS:** `60`
-- **Video Codec:** `HEVC (H.265)`
-- **Bitrate:** `140–200 Mbps` (`100–140 Mbps` works great out of the box; `140–200 Mbps` recommended with the HOS Wi-Fi/BSD patches below)
+- **Video Codec:** `HEVC (H.265)` *(recommended; 8-bit `H.264` is also supported by `v1.2.0` `Tri2Y + S-Chroma`)*
+- **Bitrate:** **`175–180 Mbps`** recommended sweet spot with the HOS Wi-Fi/BSD patches below (`100–140 Mbps` works great out of the box; slider allows up to `300 Mbps` for testing)
+- **Frames Queue Size:** **`2`** *(Switch default in `v1.2.0` for zero-hitch frame pacing)*
 - **Force Full Range Video:** `ON`
 - **Low Latency Pacing:** `ON`
-- **RCAS / Upscaling / Dithering:** `OFF` (Pass 1 already includes inline 10-bit → 8-bit static spatial IGN dithering; enabling RCAS adds an unnecessary 2nd GPU pass)
+- **RCAS Sharpening:** `OFF` (neutral reference, `~1.8 ms` GPU) or **`20–25%`** (optional crispness — now zero-shimmer with static spatial IGN in `v1.2.0`, `~2.8 ms` total GPU @ `153 MHz`)
+- **Dithering:** `OFF` (Pass 1 and RCAS automatically apply zero-shimmer static spatial IGN dithering on `4:4:4` and 10-bit streams)
+- **Dead zones → Anti-Deadzone (Left / Right):** **`14%`** default on Switch (cancels Horizon OS ~15% Joy-Con deadzone stacking with PC game deadzones; tune `0–45%` per stick)
+- **Gyro / Motion:** Attached official handheld Joy-Con SixAxis now works natively at **100 Hz** with corrected `9.80665 m/s²` gravity scaling (enable **Use Motion Sensors** / DS4 emulation in Sunshine to use gyro in Steam Input / games).
 
 In the **In-Game Overlay → Options → Artemis Settings**:
 - **True 4:4:4 RGB / Lanczos-3:** `ON`
-- **10-bit HEVC Main10 (next stream):** `ON`
+- **10-bit HEVC Main10 (next stream):** `ON` *(turn `OFF` to use 8-bit H.264)*
 - **NVDEC adaptive clock (DFS):** `ON`
-- **Latency HUD:** `OFF` (turn on briefly to confirm `4:4:4 RGB 10b   60 fps` and `GPU pass ~1.8 ms`)
+- **Latency HUD:** `OFF` (turn on briefly to confirm `4:4:4 RGB 10b   60 fps` and full GPU pass `~1.8–2.8 ms`)
+- **Pacing metrics log (`pacing.csv`):** `OFF` (turn `ON` temporarily to log per-second `dt`, decode, GPU, drop, hitch, and skip stats to `/switch/Artemis-444/pacing.csv`)
 
 ---
 
@@ -114,9 +120,9 @@ docked_mem=1331
 
 Why these exact clocks?
 - **`918 MHz` CPU:** Lowest tested Mariko CPU step that handles `140–200 Mbps` bursts with `0` drops.
-- **`153 MHz` GPU:** Single-pass 6-plane `4:4:4` unpacker completes in `~1.8–2.0 ms` (GPU voltage already floors at `153 MHz`; `76 MHz` misses 60 fps).
+- **`153 MHz` GPU:** Single-pass 4-plane `Tri2Y + S-Chroma` unpacker completes in `~1.8 ms` (`~2.8 ms` with RCAS enabled; GPU voltage already floors at `153 MHz`, while `76 MHz` misses 60 fps).
 - **`1331 MHz` MEM:** Lowest valid Mariko handheld DRAM clock above `204 MHz` in upstream `sys-clk`.
-- **NVDEC:** Automatically scaled in-app by `NvdecDfs` (`384–716.8 MHz` knee), keeping the Switch fan near-silent.
+- **NVDEC:** Automatically scaled in-app by `NvdecDfs` (`537.6–716.8 MHz` knee, `652.8 MHz` start, 1-tick step-up), keeping the Switch fan near-silent with zero decode-ramp stutters.
 
 ---
 
@@ -128,8 +134,9 @@ Requires a `devkitPro` (`devkitA64` + `uam`) Linux/Docker/WSL2 environment (matc
 git clone --recursive https://github.com/kingtacos/Artemis-444.git
 cd Artemis-444
 
-# If you modify app/src/streaming/video/deko3d/texture_fsh.glsl, recompile it first:
+# If you modify Deko3D fragment shaders, recompile them first:
 uam -s frag app/src/streaming/video/deko3d/texture_fsh.glsl -o resources/shaders/texture_fsh.dksh
+uam -s frag app/src/streaming/video/deko3d/rcas_fsh.glsl -o resources/shaders/rcas_fsh.dksh
 
 cmake -B build/switch -DPLATFORM_SWITCH=ON -DUSE_DEKO3D=ON \
   -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake"

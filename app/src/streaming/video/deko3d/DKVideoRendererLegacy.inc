@@ -943,10 +943,14 @@ bool DKVideoRenderer::submitUpscalingPresentPass() {
         const float debandThresh = m_frame_10bit ? (2.0f / 255.0f) : (4.0f / 255.0f);
         postConstants.control[1] =
             m_deband_enabled ? floatToBits(debandThresh) : 0u;
+        const bool autoStaticDither =
+            !m_dithering_enabled &&
+            (m_deband_enabled || m_frame_10bit ||
+             (handheld::is1440p && m_tiled444_requested && !m_frame_pq));
         const float ditherStrength =
             m_dithering_enabled
                 ? std::clamp(Settings::instance().dithering_strength(), 1.0f, 10.0f)
-                : ((m_deband_enabled || m_frame_10bit) ? 1.0f : 0.0f);
+                : (autoStaticDither ? 1.0f : 0.0f);
         const float deblockStrength =
             m_deblock_enabled ? (m_frame_10bit ? 0.30f : 0.45f) : 0.0f;
         const uint32_t ditherFixed =
@@ -954,7 +958,9 @@ bool DKVideoRenderer::submitUpscalingPresentPass() {
         const uint32_t deblockFixed =
             static_cast<uint32_t>(std::lround(deblockStrength * 1000.0f)) & 0xFFFFu;
         postConstants.control[2] = ditherFixed | (deblockFixed << 16u);
-        postConstants.control[3] = m_post_frame++;
+        const uint32_t postFrame = (m_post_frame++) & 0x7FFFFFFFu;
+        postConstants.control[3] =
+            postFrame | (autoStaticDither ? 0x80000000u : 0u);
 
         presentCmdbuf.bindShaders(DkStageFlag_GraphicsMask,
                                   {vertexShader, rcasFragmentShader});
@@ -994,6 +1000,10 @@ bool DKVideoRenderer::submitUpscalingPresentPass() {
                 toMicroseconds(PostProcessClock::now() - ditheringStageStart);
             m_video_render_stats_progress.dithered_frames++;
         }
+    }
+
+    if (timingRequested && passTimes) {
+        presentCmdbuf.reportCounter(DkCounter_Timestamp, passTimes.getGpuAddr() + 16);
     }
 
     queue.submitCommands(presentCmdMemRing.end(presentCmdbuf));
@@ -1086,7 +1096,9 @@ void DKVideoRenderer::recordStaticCommands(AVFrame* frame) {
         geometry.source.x, geometry.source.y,
         geometry.source.width, geometry.source.height};
     filterRequested = handheld::enabled;
-    timingRequested = handheld::hud;
+    // Always measure real full-frame GPU cost (decode + RCAS/post-process)
+    // with zero-wait hardware timestamps so lateLatch uses true GPU p95.
+    timingRequested = true;
     const bool is1080Src = (m_frame_width == 1920 && m_frame_height == 1080 &&
                             sourceViewport.width == 1920.f && sourceViewport.height == 1080.f);
     const bool is1440Src = (m_frame_width == 2560 && m_frame_height == 1440 &&
@@ -1172,7 +1184,7 @@ void DKVideoRenderer::recordStaticCommands(AVFrame* frame) {
 
     displayTransformState.orientation[1] =
         useTiled444 ? 10.0f : (handheld::active ? 1.f : 0.f);
-    if (useTiled444 && !needPostTarget && m_frame_10bit) {
+    if (useTiled444 && !needPostTarget) {
         displayTransformState.offset[3] = 1.0f / 255.0f;
     }
     m_chroma_guide_requested = handheld::chromaGuide;
@@ -1240,8 +1252,12 @@ void DKVideoRenderer::recordStaticCommands(AVFrame* frame) {
                   static_cast<uint32_t>(height)}}});
     };
 
-    auto drawDecodePass = [&](const Transformation& transformState) {
-        cmdbuf.clearColor(0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, 1.0f);
+    auto drawDecodePass = [&](const Transformation& transformState,
+                              bool emitEndTimestamp = true,
+                              bool clearTarget = false) {
+        if (clearTarget) {
+            cmdbuf.clearColor(0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, 1.0f);
+        }
         bindFullscreenState(fragmentShader);
         cmdbuf.bindTextures(DkStage_Fragment, 0,
                             dkMakeTextureHandle(lumaTextureId, 0));
@@ -1256,23 +1272,30 @@ void DKVideoRenderer::recordStaticCommands(AVFrame* frame) {
                                  sizeof(transformState), &transformState);
             cmdbuf.barrier(DkBarrier_None, DkInvalidateFlags_Shader);
         }
-        // Time only the conversion + resize draw, without waiting on this frame.
+        // Time the full GPU render (including post-process when present),
+        // without stalling the CPU on this frame.
         if (timingRequested && passTimes)
             cmdbuf.reportCounter(DkCounter_Timestamp, passTimes.getGpuAddr());
         cmdbuf.draw(DkPrimitive_Quads, QuadVertexData.size(), 1, 0, 0);
-        if (timingRequested && passTimes)
+        if (emitEndTimestamp && timingRequested && passTimes)
             cmdbuf.reportCounter(DkCounter_Timestamp, passTimes.getGpuAddr() + 16);
     };
 
     auto bindFramebufferContent = [&]() {
         directDraw = true;
-        cmdbuf.setViewports(
-            0, {{{0.0f, 0.0f, static_cast<float>(m_screen_width),
-                  static_cast<float>(m_screen_height), 0.0f, 1.0f}}});
-        cmdbuf.setScissors(
-            0, {{{0, 0, static_cast<uint32_t>(m_screen_width),
-                  static_cast<uint32_t>(m_screen_height)}}});
-        cmdbuf.clearColor(0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, 1.0f);
+        const bool fullScreenPresent =
+            m_present_x <= 0.0f && m_present_y <= 0.0f &&
+            m_present_width >= static_cast<float>(m_screen_width) &&
+            m_present_height >= static_cast<float>(m_screen_height);
+        if (!fullScreenPresent) {
+            cmdbuf.setViewports(
+                0, {{{0.0f, 0.0f, static_cast<float>(m_screen_width),
+                      static_cast<float>(m_screen_height), 0.0f, 1.0f}}});
+            cmdbuf.setScissors(
+                0, {{{0, 0, static_cast<uint32_t>(m_screen_width),
+                      static_cast<uint32_t>(m_screen_height)}}});
+            cmdbuf.clearColor(0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, 1.0f);
+        }
         cmdbuf.setViewports(
             0, {{{m_present_x, m_present_y, m_present_width,
                   m_present_height, 0.0f, 1.0f}}});
@@ -1300,12 +1323,11 @@ void DKVideoRenderer::recordStaticCommands(AVFrame* frame) {
 
         bindRenderTarget(sourceTargetImage, m_source_target_width,
                          m_source_target_height);
-        drawDecodePass(sourceTransformState);
+        drawDecodePass(sourceTransformState, false, false);
         cmdbuf.barrier(DkBarrier_Tiles, DkInvalidateFlags_Image);
 
         bindRenderTarget(upscalingTargetImage, m_upscaling_target_width,
                          m_upscaling_target_height);
-        cmdbuf.clearColor(0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, 0.0f);
         bindFullscreenState(*upscaleShader);
         cmdbuf.bindTextures(DkStage_Fragment, 0,
                             dkMakeTextureHandle(sourceTextureId, 0));
@@ -1417,16 +1439,14 @@ void DKVideoRenderer::recordStaticCommands(AVFrame* frame) {
                                  sizeof(vertTransform), &vertTransform);
             cmdbuf.barrier(DkBarrier_None, DkInvalidateFlags_Shader);
             cmdbuf.draw(DkPrimitive_Quads, QuadVertexData.size(), 1, 0, 0);
-            if (timingRequested && passTimes)
-                cmdbuf.reportCounter(DkCounter_Timestamp, passTimes.getGpuAddr() + 16);
         } else {
             bindRenderTarget(upscalingTargetImage, m_upscaling_target_width,
                              m_upscaling_target_height);
-            drawDecodePass(displayTransformState);
+            drawDecodePass(displayTransformState, false, false);
         }
     } else {
         bindFramebufferContent();
-        drawDecodePass(displayTransformState);
+        drawDecodePass(displayTransformState, true, false);
     }
 
     if (!directSepRecorded &&
@@ -1524,7 +1544,6 @@ void DKVideoRenderer::updateRenderState(int width, int height, AVFrame* frame) {
         !pqChanged && !chromaChanged && !linearChanged && !tiledChanged &&
         !scaleModeChanged && !zoomPanChanged && !fullRangeChanged &&
         !rotationChanged && filterRequested == handheld::enabled &&
-        timingRequested == handheld::hud &&
         !ditheringChanged && !upscalingChanged && !rcasChanged &&
         !debandChanged && !deblockChanged) {
         return;

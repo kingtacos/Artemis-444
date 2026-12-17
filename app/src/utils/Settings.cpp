@@ -5,6 +5,7 @@
 #endif
 #include <jansson.h>
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <iomanip>
 #include <climits>
@@ -462,6 +463,9 @@ void Settings::load() {
             if (json_t* v = json_object_get(settings, "handheld_hud")) {
                 m_handheld_hud = json_typeof(v) == JSON_TRUE;
             }
+            if (json_t* v = json_object_get(settings, "pacing_metrics")) {
+                m_pacing_metrics = json_typeof(v) == JSON_TRUE;
+            }
 
             if (json_t* hw_decoding = json_object_get(settings, "use_hw_decoding")) {
                 m_use_hw_decoding = json_typeof(hw_decoding) == JSON_TRUE;
@@ -697,6 +701,18 @@ void Settings::load() {
                     m_deadzone_stick_right = (float)json_integer_value(deadzone_stick_right) / 100.f;
                 }
             }
+
+            if (json_t* anti_deadzone_stick_left = json_object_get(settings, "anti_deadzone_stick_left")) {
+                if (json_typeof(anti_deadzone_stick_left) == JSON_INTEGER) {
+                    set_anti_deadzone_stick_left((float)json_integer_value(anti_deadzone_stick_left) / 100.f);
+                }
+            }
+
+            if (json_t* anti_deadzone_stick_right = json_object_get(settings, "anti_deadzone_stick_right")) {
+                if (json_typeof(anti_deadzone_stick_right) == JSON_INTEGER) {
+                    set_anti_deadzone_stick_right((float)json_integer_value(anti_deadzone_stick_right) / 100.f);
+                }
+            }
             
             if (json_t* rumble_force = json_object_get(settings, "rumble_force")) {
                 if (json_typeof(rumble_force) == JSON_INTEGER) {
@@ -848,6 +864,7 @@ void Settings::load() {
     handheld::hevc10Bit     = m_handheld_hevc_10bit;
     handheld::nvdecMaxClock = m_handheld_nvdec_boost;
     handheld::hud           = m_handheld_hud;
+    handheld::pacingMetrics = m_pacing_metrics;
     // Always-on low-latency / quality pipeline defaults; obsolete filters disabled.
     handheld::deband        = false;
     handheld::deblock       = false;
@@ -921,6 +938,7 @@ void Settings::save() {
             json_object_set_new(settings, "handheld_hevc_10bit", m_handheld_hevc_10bit ? json_true() : json_false());
             json_object_set_new(settings, "handheld_nvdec_boost", m_handheld_nvdec_boost ? json_true() : json_false());
             json_object_set_new(settings, "handheld_hud", m_handheld_hud ? json_true() : json_false());
+            json_object_set_new(settings, "pacing_metrics", m_pacing_metrics ? json_true() : json_false());
             json_object_set_new(settings, "enable_hdr", m_enable_hdr ? json_true() : json_false());
             json_object_set_new(settings, "enable_upscaling", upscaling() ? json_true() : json_false());
             json_object_set_new(settings, "upscaling_mode", json_integer(upscaling_mode()));
@@ -999,8 +1017,10 @@ void Settings::save() {
             json_object_set_new(settings, "overlay_hold_time", json_integer(m_overlay_options.holdTime));
             json_object_set_new(settings, "mouse_input_hold_time", json_integer(m_mouse_input_options.holdTime));
             json_object_set_new(settings, "mouse_speed_multiplier", json_integer(m_mouse_speed_multiplier));
-            json_object_set_new(settings, "deadzone_stick_left", json_integer(int(m_deadzone_stick_left * 100.f)));
-            json_object_set_new(settings, "deadzone_stick_right", json_integer(int(m_deadzone_stick_right * 100.f)));
+            json_object_set_new(settings, "deadzone_stick_left", json_integer(std::lround(m_deadzone_stick_left * 100.f)));
+            json_object_set_new(settings, "deadzone_stick_right", json_integer(std::lround(m_deadzone_stick_right * 100.f)));
+            json_object_set_new(settings, "anti_deadzone_stick_left", json_integer(std::lround(m_anti_deadzone_stick_left * 100.f)));
+            json_object_set_new(settings, "anti_deadzone_stick_right", json_integer(std::lround(m_anti_deadzone_stick_right * 100.f)));
             json_object_set_new(settings, "rumble_force", json_integer(m_rumble_force));
             json_object_set_new(settings, "current_mapping_layout", json_integer(m_current_mapping_layout));
             json_object_set_new(settings, "keyboard_type", json_integer(m_keyboard_type));

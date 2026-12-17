@@ -608,13 +608,16 @@ SettingsTab::SettingsTab() {
 
     deadzoneStickLeft->setText("settings/deadzone/stick_left"_i18n);
     deadzoneStickRight->setText("settings/deadzone/stick_right"_i18n);
+    antiDeadzoneStickLeft->setText("settings/deadzone/anti_stick_left"_i18n);
+    antiDeadzoneStickRight->setText("settings/deadzone/anti_stick_right"_i18n);
 
     updateDeadZoneItems();
 
     deadzoneStickLeft->registerClickAction([this](View* view) {
-        int currentValue = int(Settings::instance().get_deadzone_stick_left() * 100);
+        int currentValue = static_cast<int>(std::lround(Settings::instance().get_deadzone_stick_left() * 100.f));
         bool res = Application::getImeManager()->openForNumber([&](long number) {
-                                                        Settings::instance().set_deadzone_stick_left(float(number) / 100.f);
+                                                        Settings::instance().set_deadzone_stick_left(std::clamp(float(number), 0.f, 95.f) / 100.f);
+                                                        Settings::instance().save();
                                                         this->updateDeadZoneItems();
                                                     },
                                                     "settings/deadzone/stick_left"_i18n, "settings/deadzone/input_hint"_i18n, 2,
@@ -623,6 +626,7 @@ SettingsTab::SettingsTab() {
 
         if (!res) {
             Settings::instance().set_deadzone_stick_left(0);
+            Settings::instance().save();
             this->updateDeadZoneItems();
         }
 
@@ -630,9 +634,10 @@ SettingsTab::SettingsTab() {
     });
 
     deadzoneStickRight->registerClickAction([this](View* view) {
-        int currentValue = int(Settings::instance().get_deadzone_stick_right() * 100);
+        int currentValue = static_cast<int>(std::lround(Settings::instance().get_deadzone_stick_right() * 100.f));
         bool res = Application::getImeManager()->openForNumber([&](long number) {
-                                                        Settings::instance().set_deadzone_stick_right(float(number) / 100.f);
+                                                        Settings::instance().set_deadzone_stick_right(std::clamp(float(number), 0.f, 95.f) / 100.f);
+                                                        Settings::instance().save();
                                                         this->updateDeadZoneItems();
                                                     },
                                                     "settings/deadzone/stick_right"_i18n, "settings/deadzone/input_hint"_i18n, 2,
@@ -641,9 +646,36 @@ SettingsTab::SettingsTab() {
 
         if (!res) {
             Settings::instance().set_deadzone_stick_right(0);
+            Settings::instance().save();
             this->updateDeadZoneItems();
         }
 
+        return true;
+    });
+
+    antiDeadzoneStickLeft->registerClickAction([this](View* view) {
+        int currentValue = static_cast<int>(std::lround(Settings::instance().get_anti_deadzone_stick_left() * 100.f));
+        Application::getImeManager()->openForNumber([&](long number) {
+                                                        Settings::instance().set_anti_deadzone_stick_left(std::clamp(float(number), 0.f, 45.f) / 100.f);
+                                                        Settings::instance().save();
+                                                        this->updateDeadZoneItems();
+                                                    },
+                                                    "settings/deadzone/anti_stick_left"_i18n, "settings/deadzone/anti_input_hint"_i18n, 2,
+                                                    currentValue > 0 ? std::to_string(currentValue) : "0", "",
+                                                    "", 0);
+        return true;
+    });
+
+    antiDeadzoneStickRight->registerClickAction([this](View* view) {
+        int currentValue = static_cast<int>(std::lround(Settings::instance().get_anti_deadzone_stick_right() * 100.f));
+        Application::getImeManager()->openForNumber([&](long number) {
+                                                        Settings::instance().set_anti_deadzone_stick_right(std::clamp(float(number), 0.f, 45.f) / 100.f);
+                                                        Settings::instance().save();
+                                                        this->updateDeadZoneItems();
+                                                    },
+                                                    "settings/deadzone/anti_stick_right"_i18n, "settings/deadzone/anti_input_hint"_i18n, 2,
+                                                    currentValue > 0 ? std::to_string(currentValue) : "0", "",
+                                                    "", 0);
         return true;
     });
 
@@ -960,20 +992,40 @@ SettingsTab::SettingsTab() {
 }
 
 void SettingsTab::updateDeadZoneItems() {
-    if (Settings::instance().get_deadzone_stick_left() > 0) {
+    const int dzLeft = static_cast<int>(std::lround(Settings::instance().get_deadzone_stick_left() * 100.f));
+    if (dzLeft > 0) {
         deadzoneStickLeft->setDetailTextColor(Application::getTheme()["brls/list/listItem_value_color"]);
-        deadzoneStickLeft->setDetailText(fmt::format("{}%", int(Settings::instance().get_deadzone_stick_left() * 100.f)));
+        deadzoneStickLeft->setDetailText(fmt::format("{}%", dzLeft));
     } else {
         deadzoneStickLeft->setDetailTextColor(Application::getTheme()["brls/text_disabled"]);
         deadzoneStickLeft->setDetailText("hints/off"_i18n);
     }
 
-    if (Settings::instance().get_deadzone_stick_right() > 0) {
+    const int dzRight = static_cast<int>(std::lround(Settings::instance().get_deadzone_stick_right() * 100.f));
+    if (dzRight > 0) {
         deadzoneStickRight->setDetailTextColor(Application::getTheme()["brls/list/listItem_value_color"]);
-        deadzoneStickRight->setDetailText(fmt::format("{}%", int(Settings::instance().get_deadzone_stick_right() * 100)));
+        deadzoneStickRight->setDetailText(fmt::format("{}%", dzRight));
     } else {
         deadzoneStickRight->setDetailTextColor(Application::getTheme()["brls/text_disabled"]);
         deadzoneStickRight->setDetailText("hints/off"_i18n);
+    }
+
+    const int antiLeft = static_cast<int>(std::lround(Settings::instance().get_anti_deadzone_stick_left() * 100.f));
+    if (antiLeft > 0) {
+        antiDeadzoneStickLeft->setDetailTextColor(Application::getTheme()["brls/list/listItem_value_color"]);
+        antiDeadzoneStickLeft->setDetailText(fmt::format("{}%", antiLeft));
+    } else {
+        antiDeadzoneStickLeft->setDetailTextColor(Application::getTheme()["brls/text_disabled"]);
+        antiDeadzoneStickLeft->setDetailText("hints/off"_i18n);
+    }
+
+    const int antiRight = static_cast<int>(std::lround(Settings::instance().get_anti_deadzone_stick_right() * 100.f));
+    if (antiRight > 0) {
+        antiDeadzoneStickRight->setDetailTextColor(Application::getTheme()["brls/list/listItem_value_color"]);
+        antiDeadzoneStickRight->setDetailText(fmt::format("{}%", antiRight));
+    } else {
+        antiDeadzoneStickRight->setDetailTextColor(Application::getTheme()["brls/text_disabled"]);
+        antiDeadzoneStickRight->setDetailText("hints/off"_i18n);
     }
 }
 

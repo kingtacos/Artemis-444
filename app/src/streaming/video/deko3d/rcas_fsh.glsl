@@ -202,9 +202,11 @@ vec3 applyDeband(vec3 color, ivec2 ip, ivec2 size, float threshold, uint frame)
     return mix(color, avg, w);
 }
 
-vec3 applyDither(vec3 color, float strength, uint frame)
+vec3 applyDither(vec3 color, float strength, uint frame, bool staticSpatial)
 {
-    vec2 seed = gl_FragCoord.xy + vec2(float(frame & 63u) * 5.588238);
+    vec2 seed = staticSpatial
+        ? gl_FragCoord.xy
+        : (gl_FragCoord.xy + vec2(float(frame & 63u) * 5.588238));
     float n = interleavedGradientNoise(seed) - 0.5;
     // Mask exact 0.0 / 1.0 endpoints so pure black stays 0 and pure white stays 255.
     vec3 endMask = step(vec3(1e-5), color) * step(color, vec3(1.0 - 1e-5));
@@ -220,6 +222,8 @@ void main()
 
     float ditherStrength = float(u.control.z & 0xFFFFu) * 0.001;
     float deblockStrength = float(u.control.z >> 16u) * 0.001;
+    uint postFrame = u.control.w & 0x7FFFFFFFu;
+    bool staticDither = (u.control.w & 0x80000000u) != 0u;
 
     vec3 color;
     if (u.control.x != 0u) {
@@ -237,11 +241,11 @@ void main()
 
     float debandThreshold = uintBitsToFloat(u.control.y);
     if (debandThreshold > 0.0) {
-        color = applyDeband(color, ip, size, debandThreshold, u.control.w);
+        color = applyDeband(color, ip, size, debandThreshold, postFrame);
     }
 
     if (ditherStrength > 0.0) {
-        color = applyDither(color, ditherStrength, u.control.w);
+        color = applyDither(color, ditherStrength, postFrame, staticDither);
     }
 
     outColor = vec4(color, 1.0);

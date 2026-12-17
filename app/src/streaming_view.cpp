@@ -158,8 +158,10 @@ StreamingView::StreamingView(const Host& host, const AppInfo& app) : host(host),
         Application::getWindowShouldCloseEvent()->subscribe([this] {
             MoonlightInputManager::instance().stopFastPollThread();
 #if defined(PLATFORM_SWITCH) && defined(BOREALIS_USE_DEKO3D)
+            svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3B);
             handheld::applyNvdecBoost(false);
             handheld::telemetry.stop();
+            handheld::pacingLogger.stop();
 #endif
             if (terminated || !session)
                 return;
@@ -175,7 +177,11 @@ StreamingView::StreamingView(const Host& host, const AppInfo& app) : host(host),
     MoonlightInputManager::instance().resetForNewSession();
 
 #if defined(PLATFORM_SWITCH) && defined(BOREALIS_USE_DEKO3D)
+    // Elevate main render/present thread on Core 0 above AudioRecv (0x2C)
+    // to prevent audio packets preempting our tight VSync present deadline.
+    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x28);
     handheld::applyNvdecBoost(handheld::nvdecMaxClock);
+    handheld::pacing.reset();
     Application::setSwapInterval(handheld::disableVsync ? 0 : 1);
 #endif
 
@@ -468,6 +474,15 @@ void StreamingView::draw(NVGcontext* vg, float x, float y, float width,
     if (artemis::streaming::shouldPresentStreamFrame(session->is_terminated(),
                                                      session->is_active())) {
 #if defined(PLATFORM_SWITCH)
+#if defined(BOREALIS_USE_DEKO3D)
+        {
+            const float periodMs = Settings::instance().fps() > 0
+                ? (1000.0f / static_cast<float>(Settings::instance().fps()))
+                : 16.6667f;
+            handheld::pacing.onFrameStart(std::chrono::steady_clock::now(),
+                                          periodMs);
+        }
+#endif
         const int presentW =
             Application::windowWidth > 0 ? Application::windowWidth : (int)width;
         const int presentH =
@@ -516,7 +531,9 @@ void StreamingView::draw(NVGcontext* vg, float x, float y, float width,
         const bool isPoor = session->connection_status_is_poor();
 
         if (handheld::nvdecMaxClock) {
-            handheld::updateNvdecDfs(video.current_decoding_time, LiGetMillis());
+            handheld::updateNvdecDfs(video.current_decoding_time,
+                                     handheld::pacing.consumeDecSpikeMs(),
+                                     LiGetMillis());
         }
 
         static const void* s_lastSession = nullptr;
@@ -524,6 +541,10 @@ void StreamingView::draw(NVGcontext* vg, float x, float y, float width,
         static uint64_t s_lastPollMs = 0;
         static uint64_t s_lastDrops = 0;
         static uint64_t s_dropsPerSec = 0;
+        static size_t s_lastRepeats = 0;
+        static size_t s_lastSkips = 0;
+        static size_t s_repeatsPerSec = 0;
+        static size_t s_skipsPerSec = 0;
         static uint32_t s_poorTrips = 0;
         static bool s_wasPoor = false;
         static uint32_t s_rtt = 0, s_rttVar = 0;
@@ -533,6 +554,7 @@ void StreamingView::draw(NVGcontext* vg, float x, float y, float width,
         static int s_rcvBufKB = 0;
         static bool s_isAppMode = true;
         static bool s_telemetryActive = false;
+        static bool s_pacingLogActive = false;
 
         const uint64_t nowMs = LiGetMillis();
         if (s_lastSession != session) {
@@ -541,6 +563,10 @@ void StreamingView::draw(NVGcontext* vg, float x, float y, float width,
             s_lastPollMs = 0;
             s_lastDrops = 0;
             s_dropsPerSec = 0;
+            s_lastRepeats = 0;
+            s_lastSkips = 0;
+            s_repeatsPerSec = 0;
+            s_skipsPerSec = 0;
             s_poorTrips = 0;
             s_wasPoor = false;
             s_haveRtt = false;
@@ -551,8 +577,18 @@ void StreamingView::draw(NVGcontext* vg, float x, float y, float width,
             handheld::decQueueMs.store(0.0f, std::memory_order_relaxed);
             handheld::maxFrameKB.store(0, std::memory_order_relaxed);
             handheld::decodeErrors.store(0, std::memory_order_relaxed);
+            handheld::pacing.reset();
+            handheld::pacingLogger.stop();
+            s_pacingLogActive = false;
             handheld::telemetry.stop();
             s_telemetryActive = false;
+        }
+        if (handheld::pacingMetrics && !s_pacingLogActive) {
+            handheld::pacingLogger.start(Settings::instance().working_dir());
+            s_pacingLogActive = true;
+        } else if (!handheld::pacingMetrics && s_pacingLogActive) {
+            handheld::pacingLogger.stop();
+            s_pacingLogActive = false;
         }
         if (handheld::netDebug && !s_telemetryActive) {
             handheld::telemetry.start(session->address(), nowMs);
@@ -581,15 +617,50 @@ void StreamingView::draw(NVGcontext* vg, float x, float y, float width,
         const uint32_t decErrs = handheld::decodeErrors.load(std::memory_order_relaxed);
 
         if (s_lastPollMs == 0 || nowMs - s_lastPollMs >= 1000) {
-            if (s_lastPollMs != 0 && video.network_dropped_frames >= s_lastDrops) {
-                s_dropsPerSec = video.network_dropped_frames - s_lastDrops;
+            const size_t curRepeats = holder.getFakeFrameStat();
+            const size_t curSkips = holder.getFrameDropStat();
+            if (s_lastPollMs != 0) {
+                s_dropsPerSec = video.network_dropped_frames >= s_lastDrops
+                    ? (video.network_dropped_frames - s_lastDrops) : 0;
+                s_repeatsPerSec = curRepeats >= s_lastRepeats
+                    ? (curRepeats - s_lastRepeats) : 0;
+                s_skipsPerSec = curSkips >= s_lastSkips
+                    ? (curSkips - s_lastSkips) : 0;
             } else {
                 s_dropsPerSec = 0;
+                s_repeatsPerSec = 0;
+                s_skipsPerSec = 0;
             }
             s_lastDrops = video.network_dropped_frames;
+            s_lastRepeats = curRepeats;
+            s_lastSkips = curSkips;
             s_haveRtt = LiGetEstimatedRttInfo(&s_rtt, &s_rttVar);
             s_haveLink = handheld::readLinkInfo(s_isWifi, s_bars);
+            const auto pSnap = handheld::pacing.flushSecond();
             s_lastPollMs = nowMs;
+
+            if (s_pacingLogActive && pSnap.valid) {
+                const double tSec = (nowMs >= s_sessionStartMs)
+                    ? static_cast<double>(nowMs - s_sessionStartMs) / 1000.0
+                    : 0.0;
+                const auto& gpu = handheld::timing;
+                const auto pRow = fmt::format(
+                    "{:.1f},{:.1f},{:.2f},{:.2f},{:.2f},{:.2f},{},{},"
+                    "{},{},{},{},{:.2f},{:.2f},"
+                    "{:.2f},{:.2f},{:.2f},{},{:.1f},{:.1f},{},{},{:.1f}\n",
+                    tSec, render.rendered_fps,
+                    pSnap.dtP50, pSnap.dtP95, pSnap.dtP99, pSnap.dtMax,
+                    pSnap.hitches22Sec, pSnap.hitchesTotal,
+                    s_repeatsPerSec, s_skipsPerSec,
+                    pSnap.llWaitsSec, pSnap.llMissesSec,
+                    gpu.mean, gpu.p95,
+                    video.current_decoding_time, pSnap.decP95, pSnap.decMax,
+                    handheld::nvdecClockMHz,
+                    video.current_queue_wait_ms, video.current_client_pipeline_ms,
+                    holder.getFrameQueueSize(),
+                    video.network_dropped_frames, video.current_video_mbps);
+                handheld::pacingLogger.logRow(pRow);
+            }
 
             if (s_telemetryActive) {
                 const float netMaxMs =
@@ -633,10 +704,12 @@ void StreamingView::draw(NVGcontext* vg, float x, float y, float width,
             if (Settings::instance().rcas() && Settings::instance().rcas_strength() > 0.0f) {
                 fxTags += fmt::format(" +RCAS{:.0f}", Settings::instance().rcas_strength() * 100.0f);
             }
+            const auto& pSnap = handheld::pacing.lastSnap;
             const auto text = fmt::format(
                 "{}{}{}   {:.0f} fps   {:.1f} Mbps\n"
-                "GPU pass   {}{}\n"
-                "Decode {:.1f}   Queue {:.1f}   Client {:.1f} ms",
+                "GPU full   {}{}\n"
+                "Decode {:.1f} (p95 {:.1f} max {:.1f})   Q {:.1f}   Cli {:.1f} ms\n"
+                "Pacing dt {:.1f} / p95 {:.1f} / max {:.1f} ms   Hitch {} ({})",
                 handheld::active
                     ? (handheld::is1440p
                         ? (handheld::tiled444 ? "4:4:4 RGB" : "Lin-L3 2x")
@@ -649,11 +722,13 @@ void StreamingView::draw(NVGcontext* vg, float x, float y, float width,
                           : std::string("waiting"),
                 handheld::nvdecClockMHz ? fmt::format("   NVDEC {}M", handheld::nvdecClockMHz)
                                         : std::string(""),
-                video.current_decoding_time, video.current_queue_wait_ms,
-                video.current_client_pipeline_ms);
+                video.current_decoding_time, pSnap.decP95, pSnap.decMax,
+                video.current_queue_wait_ms, video.current_client_pipeline_ms,
+                pSnap.dtP50, pSnap.dtP95, pSnap.dtMax,
+                pSnap.hitches22Sec, pSnap.hitchesTotal);
             nvgSave(vg);
             nvgBeginPath(vg);
-            nvgRoundedRect(vg, x+14, y+14, 585, 92, 10);
+            nvgRoundedRect(vg, x+14, y+14, 620, 114, 10);
             nvgFillColor(vg, nvgRGBA(9,17,28,220));
             nvgFill(vg);
             nvgFontFaceId(vg, Application::getFont(FONT_REGULAR));
@@ -801,6 +876,21 @@ void StreamingView::draw(NVGcontext* vg, float x, float y, float width,
                                   AVFrameHolder::instance().getFrameQueueSize(),
                                   AVFrameHolder::instance().getFrameQueueTargetDepth(),
                                   AVFrameHolder::instance().getFrameQueueCapacity());
+#if defined(PLATFORM_SWITCH) && defined(BOREALIS_USE_DEKO3D)
+        {
+            const auto& pSnap = handheld::pacing.lastSnap;
+            const auto& gpu = handheld::timing;
+            statistics += fmt::format(
+                "\nPacing dt p50/p95/p99/max: {:.1f} / {:.1f} / {:.1f} / {:.1f} ms\n"
+                "Hitches >22ms (1s | total): {} | {}  (JIT wait/miss: {}/{})\n"
+                "GPU full avg/p95: {:.2f} / {:.2f} ms | Dec p95/max: {:.1f} / {:.1f} ms | NVDEC {} MHz",
+                pSnap.dtP50, pSnap.dtP95, pSnap.dtP99, pSnap.dtMax,
+                pSnap.hitches22Sec, pSnap.hitchesTotal,
+                pSnap.llWaitsSec, pSnap.llMissesSec,
+                gpu.mean, gpu.p95, pSnap.decP95, pSnap.decMax,
+                handheld::nvdecClockMHz);
+        }
+#endif
 
         nvgFontFaceId(vg, Application::getFont(FONT_REGULAR));
         nvgFontSize(vg, 20);
@@ -1216,8 +1306,10 @@ StreamingView::~StreamingView() {
     MoonlightInputManager::instance().stopFastPollThread();
     clearControllerRumble();
 #if defined(PLATFORM_SWITCH) && defined(BOREALIS_USE_DEKO3D)
+    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3B);
     handheld::applyNvdecBoost(false);
     handheld::telemetry.stop();
+    handheld::pacingLogger.stop();
 #endif
     restoreGlobalSettingsIfNeeded();
     if (session) {

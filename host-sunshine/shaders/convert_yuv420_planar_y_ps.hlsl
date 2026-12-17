@@ -41,11 +41,13 @@ float triFwd(float x, float n) {
     return saturate((fmod(k, 2.0) > 0.5) ? (1.0 - frac) : frac);
 }
 
-// Shadow-warped RGB: rgbS = (sqrt(RGB + 0.01) - 0.1) / (sqrt(1.01) - 0.1)
-// Boosts dark luma (5.5x base, 22x folded) AND dark red/green/fog chroma (up to 16.5x folded)
-// simultaneously before BT.709 YCbCr, with zero clipping across the full sRGB cube.
-float3 sqrtRgbFwd(float3 c) {
-    return saturate((sqrt(saturate(c) + 0.01) - 0.1) * 1.10498756);
+// Zero-fold smooth odd S-curve chroma companding (p=0.65, e=0.02):
+// Boosts low-saturation / dark-fog chroma ~2.7x (~9.5-bit dark chroma in 8-bit H.264,
+// ~11.5-bit in 10-bit HEVC) with zero folds, zero branch flips, and flat U=V=0.5.
+float sChromaFwd(float c01) {
+    float d = (saturate(c01) - 0.5) * 2.0;
+    float w = (pow(abs(d) + 0.02, 0.65) - 0.0786447067) * 1.0703083431;
+    return saturate(0.5 + 0.5 * ((d >= 0.0) ? w : -w));
 }
 
 float main_ps(vertex_t input) : SV_Target
@@ -53,12 +55,12 @@ float main_ps(vertex_t input) : SV_Target
     uint srcW, srcH;
     image.GetDimensions(srcW, srcH);
 
-    // True 10-bit 4:4:4 6-Plane Sparse-DZ Polyphase Folded BT.709 YCbCr (Tri4Y / Tri3C):
-    //   TL (0..1279,   0..719)  = 32-bit Linear-Light Lanczos-3 SqrtRGB Y = 0.2126*R + 0.7152*G + 0.0722*B
-    //   TR (1280..2559,0..719)  = Tri(3 * Cb01), Cb01 = (B - Y) / 1.8556 + 0.5
-    //   BL (0..1279, 720..1439) = Tri(3 * Cr01), Cr01 = (R - Y) / 1.5748 + 0.5
-    //   BR (1280..2559,720..1439)= Tri(4 * Y) + 32x32 auto-detect X marker at bottom-right
-    //   (Paired with convert_yuv420_packed_uv_type0_ps.hlsl Sparse-DZ Polyphase Cb/Cr branch hints)
+    // True 4:4:4 4-Plane sRGB -> BT.709 YCbCr (Tri2Y + S-Chroma, Flat U/V = 0.5):
+    //   TL (0..1279,   0..719)   = 32-bit Linear-Light Lanczos-3 sRGB Y = 0.2126*R + 0.7152*G + 0.0722*B
+    //   TR (1280..2559,0..719)   = S-Chroma(Cb01), Cb01 = (B - Y) / 1.8556 + 0.5 (zero folds/flips)
+    //   BL (0..1279, 720..1439)  = S-Chroma(Cr01), Cr01 = (R - Y) / 1.5748 + 0.5 (zero folds/flips)
+    //   BR (1280..2559,720..1439)= Tri(2 * Y) [9-bit in H.264 / 11-bit in HEVC] + 32x32 X marker
+    //   (Paired with convert_yuv420_packed_uv_type0_ps.hlsl flat neutral U/V = 0.5 -> ~0 bits on 4:2:0 chroma)
     float dx = abs(ddx(input.tex_coord.x) * 2560.0 - 1.0);
     float dy = abs(ddy(input.tex_coord.y) * 1440.0 - 1.0);
     if (srcW == 2560u && srcH == 1440u && dx < 0.01 && dy < 0.01) {
@@ -87,16 +89,14 @@ float main_ps(vertex_t input) : SV_Target
                 }
                 acc += rowAcc * kL3[ty];
             }
-            float3 rgb = sqrtRgbFwd(linToSrgb3(acc));
+            float3 rgb = linToSrgb3(acc);
             float yVal = saturate(0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b);
             if (p.x >= 1280 && p.y >= 720) {
-                v = triFwd(yVal, 4.0);
+                v = triFwd(yVal, 2.0);
             } else if (p.x >= 1280) {
-                float cb01 = saturate((rgb.b - yVal) * (1.0 / 1.8556) + 0.5);
-                v = triFwd(cb01, 3.0);
+                v = sChromaFwd((rgb.b - yVal) * (1.0 / 1.8556) + 0.5);
             } else if (p.y >= 720) {
-                float cr01 = saturate((rgb.r - yVal) * (1.0 / 1.5748) + 0.5);
-                v = triFwd(cr01, 3.0);
+                v = sChromaFwd((rgb.r - yVal) * (1.0 / 1.5748) + 0.5);
             } else {
                 v = yVal;
             }

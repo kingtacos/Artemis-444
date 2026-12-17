@@ -9,6 +9,7 @@
 #include <borealis.hpp>
 #include "../host/HostEndpoints.hpp"
 #include "../streaming/StreamAspectRatio.hpp"
+#include <algorithm>
 #include <map>
 #include <cstdint>
 #include <cstdio>
@@ -335,6 +336,9 @@ class Settings : public Singleton<Settings> {
     void set_handheld_hud(bool value) { m_handheld_hud = value; }
     [[nodiscard]] bool handheld_hud() const { return m_handheld_hud; }
 
+    void set_pacing_metrics(bool value) { m_pacing_metrics = value; }
+    [[nodiscard]] bool pacing_metrics() const { return m_pacing_metrics; }
+
     void set_sops(bool sops) { m_sops = sops; }
     [[nodiscard]] bool sops() const { return m_sops; }
 
@@ -581,6 +585,12 @@ class Settings : public Singleton<Settings> {
     void set_deadzone_stick_right(float deadzone) { m_deadzone_stick_right = deadzone; }
     [[nodiscard]] float get_deadzone_stick_right() const { return m_deadzone_stick_right; }
 
+    void set_anti_deadzone_stick_left(float anti) { m_anti_deadzone_stick_left = std::clamp(anti, 0.0f, 0.45f); }
+    [[nodiscard]] float get_anti_deadzone_stick_left() const { return m_anti_deadzone_stick_left; }
+
+    void set_anti_deadzone_stick_right(float anti) { m_anti_deadzone_stick_right = std::clamp(anti, 0.0f, 0.45f); }
+    [[nodiscard]] float get_anti_deadzone_stick_right() const { return m_anti_deadzone_stick_right; }
+
     int get_current_mapping_layout();
     void set_current_mapping_layout(int layout) { m_current_mapping_layout = layout; }
 
@@ -623,12 +633,17 @@ class Settings : public Singleton<Settings> {
     int m_rcas_strength = 20;
     bool m_click_by_tap = false;
     int m_decoder_threads = 4;
+#ifdef __SWITCH__
+    int m_frames_queue_size = 2;
+#else
     int m_frames_queue_size = 1;
+#endif
     bool m_low_latency_pacing = true;
     bool m_handheld_lanczos = true;
     bool m_handheld_hevc_10bit = true;
     bool m_handheld_nvdec_boost = true;
     bool m_handheld_hud = false;
+    bool m_pacing_metrics = false;
     bool m_sops = false;
     bool m_play_audio = false;
     bool m_wireguard_enabled = false;
@@ -689,6 +704,15 @@ class Settings : public Singleton<Settings> {
 
     float m_deadzone_stick_left = 0;
     float m_deadzone_stick_right = 0;
+#ifdef __SWITCH__
+    // Compensate for Horizon OS ~15% built-in Joy-Con deadzone stacking with
+    // PC game deadzones (typically 15-24%). Configurable 0-45% in Settings.
+    float m_anti_deadzone_stick_left = 0.14f;
+    float m_anti_deadzone_stick_right = 0.14f;
+#else
+    float m_anti_deadzone_stick_left = 0;
+    float m_anti_deadzone_stick_right = 0;
+#endif
 
     void loadBaseLayouts();
 };

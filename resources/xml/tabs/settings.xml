@@ -139,6 +139,12 @@
             <brls:DetailCell
                     id="dead_zone_stick_right"/>
 
+            <brls:DetailCell
+                    id="anti_dead_zone_stick_left"/>
+
+            <brls:DetailCell
+                    id="anti_dead_zone_stick_right"/>
+
             <brls:Header
                 id="rumble_slider_header"
                 title="@i18n/settings/rumble_force"

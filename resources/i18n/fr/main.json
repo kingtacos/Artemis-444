@@ -465,6 +465,9 @@
             "screenshot": "Capture d'écran"
         },
         "deadzone": {
+            "anti_input_hint": "Anti-zone morte en pourcentage (0-45)",
+            "anti_stick_left": "Anti-zone morte stick gauche",
+            "anti_stick_right": "Anti-zone morte stick droit",
             "input_hint": "Dead zone value in percent",
             "stick_left": "Left stick",
             "stick_right": "Right stick",

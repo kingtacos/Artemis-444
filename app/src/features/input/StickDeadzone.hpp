@@ -38,4 +38,34 @@ inline StickAxes applyRadialDeadzone(float x, float y, float deadzone) {
     return applyRadialDeadzone(x, y, std::sqrt(x * x + y * y), deadzone);
 }
 
+// Combined inner deadzone + radial anti-deadzone.
+// Horizon OS bakes a ~12-15% hardware deadzone into Joy-Con sticks before
+// padGetStickPos() returns; PC games then apply another 15-25% deadzone on
+// top. Mapping any surviving deflection (0, 1] onto [antiDeadzone, 1] while
+// preserving exact stick angle cancels the host game's deadzone without
+// adding center drift (mag == 0 stays exact 0).
+inline StickAxes applyStickResponse(float x, float y, float deadzone,
+                                    float antiDeadzone) {
+    float mag = std::sqrt(x * x + y * y);
+    if (deadzone > 0.0f) {
+        const auto dz = applyRadialDeadzone(x, y, mag, deadzone);
+        x = dz.x;
+        y = dz.y;
+        mag = std::sqrt(x * x + y * y);
+    }
+
+    if (antiDeadzone > 0.0f) {
+        constexpr float kNoiseFloor = 0.002f;
+        if (mag <= kNoiseFloor)
+            return {0.0f, 0.0f};
+        const float anti = std::clamp(antiDeadzone, 0.0f, 0.45f);
+        const float outMag = std::min(anti + mag * (1.0f - anti), 1.0f);
+        const float scale = outMag / mag;
+        x *= scale;
+        y *= scale;
+    }
+
+    return {std::clamp(x, -1.0f, 1.0f), std::clamp(y, -1.0f, 1.0f)};
+}
+
 } // namespace artemis::input

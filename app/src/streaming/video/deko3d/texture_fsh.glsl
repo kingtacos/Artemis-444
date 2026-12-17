@@ -289,51 +289,22 @@ vec3 pqToSdr(vec3 pq) {
     return mix(lo, hi, step(vec3(0.0031308), mapped));
 }
 
-// Branchless 4x folded triangle-wave inverse (base Y + BR Tri(4*Y))
-float triInv4(float base, float tri) {
+// Branchless 2x folded triangle-wave inverse (base Y + BR Tri(2*Y): 9-bit in H.264 / 11-bit in HEVC)
+float triInv2(float base, float tri) {
     tri = clamp(tri, 0.0, 1.0);
-    float c0 = tri * 0.25;
-    float c1 = (2.0 - tri) * 0.25;
-    float c2 = (2.0 + tri) * 0.25;
-    float c3 = (4.0 - tri) * 0.25;
-    float d0 = abs(c0 - base);
-    float d1 = abs(c1 - base);
-    float d2 = abs(c2 - base);
-    float d3 = abs(c3 - base);
-    float w1 = step(d1, d0);
-    float best = mix(c0, c1, w1);
-    float bd = mix(d0, d1, w1);
-    float w2 = step(d2, bd);
-    best = mix(best, c2, w2);
-    bd = mix(bd, d2, w2);
-    best = mix(best, c3, step(d3, bd));
+    float c0 = tri * 0.5;
+    float c1 = (2.0 - tri) * 0.5;
+    float best = mix(c0, c1, step(abs(c1 - base), abs(c0 - base)));
     float distFold = min(tri, 1.0 - tri);
-    float w = 16.0 * clamp(distFold * 25.0, 0.0, 1.0);
+    float w = 4.0 * clamp(distFold * 25.0, 0.0, 1.0);
     return clamp((base + w * best) / (1.0 + w), 0.0, 1.0);
 }
 
-// Branchless sparse dead-zoned polyphase branch hint -> segment center estimate for Tri(3*C)
-float sparseHint3ToEst(float h) {
-    float s0 = 0.16666667 + h * (0.16666667 / 0.32);
-    float s1 = 0.33333333 + (h - 0.32) * (0.33333333 / 0.36);
-    float s2 = 0.66666667 + (h - 0.68) * (0.16666667 / 0.32);
-    return mix(mix(s0, s1, step(0.32, h)), s2, step(0.68, h));
-}
-
-// Branchless 3x folded triangle-wave inverse (pure VIP-Y precision, zero chroma-QP noise)
-float triInv3Pure(float hintEst, float tri) {
-    tri = clamp(tri, 0.0, 1.0);
-    float c0 = tri * (1.0 / 3.0);
-    float c1 = (2.0 - tri) * (1.0 / 3.0);
-    float c2 = (2.0 + tri) * (1.0 / 3.0);
-    float d0 = abs(c0 - hintEst);
-    float d1 = abs(c1 - hintEst);
-    float d2 = abs(c2 - hintEst);
-    float w1 = step(d1, d0);
-    float best = mix(c0, c1, w1);
-    float bd = mix(d0, d1, w1);
-    best = mix(best, c2, step(d2, bd));
-    return clamp(best, 0.0, 1.0);
+// Inverse of zero-fold smooth odd S-curve chroma companding (p=0.65, e=0.02)
+float sChromaInv(float c01) {
+    float d = (clamp(c01, 0.0, 1.0) - 0.5) * 2.0;
+    float u = clamp(pow(max(abs(d) * 0.9343101980 + 0.0786447067, 0.0), 1.5384615385) - 0.02, 0.0, 1.0);
+    return clamp(0.5 + 0.5 * ((d >= 0.0) ? u : -u), 0.0, 1.0);
 }
 
 void main()
@@ -368,48 +339,35 @@ void main()
         return;
     }
 
-    // Mode 10.0: Single-pass True 10-bit 4:4:4 6-Plane Sparse-DZ Polyphase Folded BT.709 YCbCr unpacker.
-    //   TL (0..1279,   0..719)  = SqrtRGB Y
-    //   TR (1280..2559,0..719)  = Tri(3 * Cb01)
-    //   BL (0..1279, 720..1439) = Tri(3 * Cr01)
-    //   BR (1280..2559,720..1439)= Tri(4 * Y) (except 32x32 auto-detect X marker at bottom-right)
-    //   plane1 (1280x720 UV)    = Motion-aligned polyphase Sparse-DZ branch hints for Cb & Cr
+    // Mode 10.0: Single-pass True 10-bit 4:4:4 4-Plane sRGB -> BT.709 YCbCr unpacker (Tri2Y + Direct 10-bit Cb/Cr).
+    //   TL (0..1279,   0..719)   = sRGB Y
+    //   TR (1280..2559,0..719)   = Direct 10-bit Cb01 (zero folds, zero chroma flips)
+    //   BL (0..1279, 720..1439)  = Direct 10-bit Cr01 (zero folds, zero chroma flips)
+    //   BR (1280..2559,720..1439)= Tri(2 * Y) [11-bit effective sRGB luma] (except 32x32 auto-detect X marker)
     if (u.orientation.y > 9.5) {
         float scaleY = u.yuvmat[0][0];
         float offY = u.offset.x;
-        float scaleUV = (offY > 0.01) ? (scaleY * (219.0 / 224.0)) : scaleY;
 
         ivec2 p = clamp(ivec2(uv * vec2(1280.0, 720.0)), ivec2(0), ivec2(1279, 719));
-        float yRaw     = texelFetch(plane0, p, 0).r;
-        float cbTriRaw = texelFetch(plane0, ivec2(p.x + 1280, p.y), 0).r;
-        float crTriRaw = texelFetch(plane0, ivec2(p.x, p.y + 720), 0).r;
-        float yTriRaw  = texelFetch(plane0, ivec2(p.x + 1280, p.y + 720), 0).r;
+        float yRaw    = texelFetch(plane0, p, 0).r;
+        float cbRaw   = texelFetch(plane0, ivec2(p.x + 1280, p.y), 0).r;
+        float crRaw   = texelFetch(plane0, ivec2(p.x, p.y + 720), 0).r;
+        float yTriRaw = texelFetch(plane0, ivec2(p.x + 1280, p.y + 720), 0).r;
 
-        // Polyphase motion-aligned plane1 coordinate using pure float/textureLod (no integer multiply)
-        vec2 fp        = vec2(p);
-        vec2 halfP     = floor(fp * 0.5);
-        vec2 oddP      = fp - halfP * 2.0;
-        vec2 uvCoord   = (halfP + oddP * vec2(640.0, 360.0) + 0.5) * vec2(1.0 / 1280.0, 1.0 / 720.0);
-        vec2 uvRaw     = textureLod(plane1, uvCoord, 0.0).rg;
-
-        vec4 yP = clamp((vec4(yRaw, cbTriRaw, crTriRaw, yTriRaw) - offY) * scaleY, 0.0, 1.0);
-        vec2 uvH = clamp((uvRaw - u.offset.yz) * scaleUV + 0.5, 0.0, 1.0);
+        vec4 yP = clamp((vec4(yRaw, cbRaw, crRaw, yTriRaw) - offY) * scaleY, 0.0, 1.0);
 
         // Preserve seamless fallback inside the 32x32 bottom-right auto-detect X marker,
-        // unpack BT.709 YCbCr in SqrtRGB(e=0.01) space, then invert RGB = (rgbW * span + 0.1)^2 - 0.01.
+        // unpack Tri2Y + S-Chroma BT.709 YCbCr straight to sRGB (works on both H.264 & HEVC Main10).
+        vec2 fp = vec2(p);
         float isMarker = step(1247.5, fp.x) * step(687.5, fp.y);
-        float yVal = mix(triInv4(yP.x, yP.w), yP.x, isMarker);
-        float cb01 = triInv3Pure(sparseHint3ToEst(uvH.x), yP.y);
-        float cr01 = triInv3Pure(sparseHint3ToEst(uvH.y), yP.z);
-        float cb   = cb01 - 0.5;
-        float cr   = cr01 - 0.5;
-        vec3 rgbW  = clamp(vec3(
+        float yVal = mix(triInv2(yP.x, yP.w), yP.x, isMarker);
+        float cb   = sChromaInv(yP.y) - 0.5;
+        float cr   = sChromaInv(yP.z) - 0.5;
+        vec3 rgb   = clamp(vec3(
             yVal + 1.5748 * cr,
             yVal - 0.18732427 * cb - 0.46812427 * cr,
             yVal + 1.8556 * cb
         ), 0.0, 1.0);
-        vec3 rgbT  = rgbW * 0.90498756 + 0.1;
-        vec3 rgb   = clamp(rgbT * rgbT - 0.01, 0.0, 1.0);
         if (u.offset.w > 0.0) {
             // Static zero-mean spatial IGN 10-bit -> 8-bit dither (eliminates 8-bit
             // display banding with 0% frame-to-frame temporal shimmer on still scenes).

@@ -1,12 +1,55 @@
 # Artemis-444 Benchmark & Hardware Verification
 
-Complete quantitative evaluation of every stage of the **Artemis-444** pipeline (`2560×1440 → 1280×720 @ 60 fps`), covering both the **`v1.1.0` 120-frame real-gameplay NVENC/perceptual benchmarks** and the **`v1.0.0` live uncompressed swapchain capture directly off Nintendo Switch (Mariko LCD) hardware**.
+Complete quantitative evaluation of every stage of the **Artemis-444** pipeline (`2560×1440 → 1280×720 @ 60 fps`), covering the **`v1.2.0` five-scene `20 cm` close-hold `ColorVideoVDP` perceptual suite & live Switch `pacing.csv` telemetry**, the **`v1.1.x` 120-frame gameplay & color-space ablations**, and the **`v1.0.0` live uncompressed swapchain capture directly off Nintendo Switch (Mariko LCD) hardware**.
 
 ![Benchmark source frame (2560x1440 Hyrule Castle Town night scene)](images/source_scene.png)
 
 ---
 
-## 1. `v1.1.0` Full 120-Frame Real-Gameplay Benchmark (`200 Mbps CBR`)
+## 1. `v1.2.0` Five-Scene Deterministic `1440p60` Suite (`ColorVideoVDP` at `20 cm` & `35 cm`)
+
+To move beyond single-game stills and capture real handheld compression artifacts (dark fog, shadow gradients, fast FPS motion, saturated cyan/red edges, and high-frequency foliage), we built a **5-scene deterministic `2560×1440 @ 60 fps` moving game suite**:
+- **`s1`:** SuperTuxKart — Dark Night track (deep shadows, specular highlights, dark road grain)
+- **`s2`:** SuperTuxKart — Bright Day track (foliage, high-contrast sky/edges)
+- **`s3`:** SuperTuxKart — Abyss Cyan (saturated neon/cyan gradients, dark underwater)
+- **`s4`:** Xonotic — Fast Arena FPS (rapid camera pans, high-frequency HUD/textures)
+- **`s5`:** Dark Fog Castle Scene (`OOT`) — dense volumetric dark fog & near-black gradients
+
+Each candidate was encoded through real **RTX 3080 NVENC (`200 Mbps CBR`, `P7`, `full_res`, `SAQ=OFF`, `vbv+150`)** at the Switch Wi-Fi ceiling, unpacked with the exact Switch Deko3D shader math + static spatial IGN dither, and scored with **`ColorVideoVDP`** on a calibrated `6.2"` `1280×720` LCD display model at **0 lux** and an ultra-strict **`20 cm` close-hold viewing distance** (plus `35 cm` normal handheld distance):
+
+| Pipeline (`5-scene 1440p60`, `200 Mbps` Switch Ceiling) | Viewing Dist | `ColorVideoVDP` Mean (Min) | RGB8 / Shad / Deep dB | Luma Flips (`553M` px) | `uv_ps` Fetches | Key Finding |
+|---|---:|---:|---|---:|---:|---|
+| Stock `720p 4:2:0` 8-bit | `35 cm` | `9.846` (`9.600`) | — | — | — | Severe 4:2:0 chroma blur |
+| `v1.0.0` `RGB-in-Y` (`140M P6`) | `35 cm` | `9.970` (`9.949`) | — | `0` | `0` | First `4:4:4` baseline |
+| `v1.1.1` HEVC10 `SqrtRGB Tri4Y/3C` | `20 cm` | `9.9353` (`9.8713`) | `48.2` / `48.4` / `49.2` | `34,323` | `144` | `Tri4Y` branch-flip peaks (`0.76 / 1.11 / 1.33 JND`) |
+| **`v1.2.0` HEVC10 `sRGB Tri2Y + S-Chroma`** | **`20 cm`** | **`9.9769`** (**`9.9677`**) | **`47.96` / `47.82` / `48.06`** | **`6`** | **`0`** | **`+1.85 dB` Deep Shadows vs `Tri2Y+1C`, `DkHF 8.6%`** |
+| **`v1.2.0` H.264 `sRGB Tri2Y + S-Chroma`** | **`20 cm`** | **`9.9802`** (**`9.9695`**) | **`47.00` / `46.97` / —** | **`0`** | **`0`** | **Zero-SAO; `+1.54 dB` shadows vs plain H.264; `s5 = 9.985` (`0.17 JND`)** |
+
+*Note: At `250 Mbps` (tested live on PC NVENC), `v1.2.0` H.264 `Tri2Y + S-Chroma` reaches **`35 cm` Mean `9.993` / Min `9.988`** (`s5` Dark Fog = `0.013 JND`), while `175–180 Mbps` is the rock-solid zero-drop sweet spot on Nintendo Switch 5 GHz 80 MHz Wi-Fi.*
+
+### Why `v1.2.0` `sRGB Tri2Y + S-Chroma` Replaced `v1.1.1` `SqrtRGB Tri4Y/3C`
+1. **Eliminated `Tri4Y` Branch-Flip Spikes (`34,323 → 6` flips):** `v1.1.1`'s `4×` folded luma quadrant (`Tri(4·Y)`) created narrow `0.25`-width branches where HEVC quantization errors near a fold boundary could snap to the wrong branch (`43k` flips live on `s1`, peaking at `1.33 JND` at `20 cm`). Switching to **`Tri(2·Y)`** doubles branch width and cuts flips by **>5,000×** while still providing 11-bit luma in HEVC10 and 9-bit luma in 8-bit H.264.
+2. **Zero-Fold `S-Chroma(p = 0.65, e = 0.02)` + Zero-Fetch `U/V = 0.5`:** Instead of `Tri(3·Cb/Cr)` + 144-tap `uv_ps` polyphase branch hints, smooth odd S-curve companding boosts dark/low-saturation chroma precision by **~2.7×** (`+1.85 dB` Deep Shadows over uncompanded chroma) with **zero fold discontinuities** and **zero `uv_ps` texture fetches**, freeing the entire NVENC CBR bitrate budget for the four full-resolution `Y` quadrants.
+3. **Works on Both 10-bit HEVC Main10 and 8-bit H.264:** Because `Tri(2·Y)` and `S-Chroma` require no `U/V` side-channel hints and stay cleanly within 8-bit precision tolerances, users can now choose either **10-bit HEVC Main10** (best dark-shadow PSNR & lowest banding) or **8-bit H.264** (zero HEVC SAO smoothing on subtle dark fog textures).
+4. **Zero-Shimmer RCAS Option:** Bit 31 of `postConstants.control[3]` forces static spatial IGN dithering inside `rcas_fsh.glsl`, removing 60 Hz still-frame shimmer for users who prefer subtle `20–25%` RCAS sharpening to counter HEVC SAO softness.
+
+### Live Nintendo Switch `v1.2.0` Frame-Pacing Telemetry (`pacing.csv`)
+
+Verified over a live **36-second `1440p60` HEVC10 stream at `180 Mbps`** (`RCAS 25%`, `frames_queue_size = 2`, Mariko LCD `918 / 153 / 1331 MHz`, live 5 GHz Wi-Fi) using the built-in `Pacing metrics log (pacing.csv)` toggle:
+
+| Live Switch Metric (`36s`, `180 Mbps`, `RCAS 25%`) | Measured Value |
+|---|---:|
+| **Network Drops** | **`0`** |
+| **Hitches / Missed VSyncs (`dt > 22 ms`)** | **`0`** |
+| **Queue Skips** | **`0`** |
+| **Present Interval `dt` (`p50 / p95 / p99 / max`)** | **`16.66 / 16.73 / 16.75 / 17.06 ms`** |
+| **Full GPU Pass (`Tri2Y + S-Chroma + RCAS + IGN`)** | **`2.79 ms` avg / `2.85 ms` p95** (`2.89 ms` max) |
+| **NVDEC Decode (`537.6–716.8 MHz` DFS)** | **`8.41 ms` avg / `9.17 ms` p95** |
+| **Active 60 fps Gameplay Stretch (`t = 30–36s`, `170 Mbps`)** | **`0` hitches · `0` skips · `0` drops · `23/23` JIT catches (`10.5–19.8 ms` client latency)** |
+
+---
+
+## 2. Historical Baseline: `v1.1.0` Full 120-Frame Real-Gameplay Benchmark (`200 Mbps CBR`)
 
 To test real-world motion, volumetric fog, deep shadows, and high-frequency foliage rather than synthetic stills, **120 consecutive `2560×1440 @ 60 fps` lossless gameplay frames** were downscaled in 32-bit float Linear-Light Lanczos-3, encoded through real **RTX 3080 `hevc_nvenc` Main10** (`-preset p7 -tune ull -multipass fullres -spatial-aq 0 -bf 0 -zerolatency 1 -rc cbr -b:v 200M`, VBV `+150%`), decoded back to 10-bit `P010`, unpacked through the exact Switch shader math + 60 Hz animated TPDF dither (`8-bit` display output), and scored against the 32-bit ground truth:
 
@@ -30,7 +73,7 @@ To test real-world motion, volumetric fog, deep shadows, and high-frequency foli
 
 ---
 
-## 2. `v1.1.0` Design Ablations (Color Space & Anti-Ringing Downscaler)
+## 3. `v1.1.0` Design Ablations (Color Space & Anti-Ringing Downscaler)
 
 ### A. Perceptual Color Space Sweep (`45f` gameplay, `200M CBR P7`, 6-Plane `Tri4Y / Tri3C`)
 
@@ -76,7 +119,7 @@ Auditing frame-to-frame temporal error (`tPSNR`), micro-texture preservation (`T
 
 ---
 
-## 3. Live Nintendo Switch Hardware Verification (`v1.0.0` Baseline vs. Stock `4:2:0`)
+## 4. Live Nintendo Switch Hardware Verification (`v1.0.0` Baseline vs. Stock `4:2:0`)
 
 To prove the real end-to-end pipeline on actual silicon (not just offline simulation), the exact `2560×1440` reference frame was displayed 1:1 borderless fullscreen on the Windows PC host (`RTX 3080`) and streamed over **live 5 GHz Wi-Fi (`140 Mbps`)** to a **Nintendo Switch (Mariko LCD)**. The Switch's final `1280×720 RGBA8_Unorm` display swapchain was copied directly back to CPU memory via `dkCmdBufCopyImageToBuffer` (zero screenshots/JPEG re-compression) and independently verified with stock `ffmpeg` + raw subpixel analysis:
 
@@ -105,7 +148,7 @@ To prove the real end-to-end pipeline on actual silicon (not just offline simula
 
 ---
 
-## 4. `4:2:0` Fallback Path Benchmark (`1080p` / Non-`4:4:4` Streams)
+## 5. `4:2:0` Fallback Path Benchmark (`1080p` / Non-`4:4:4` Streams)
 
 When streaming `1920×1080` or connecting to an unmodified Sunshine host, Artemis-444 automatically uses its **Linear-Light Luma Lanczos-3 + 4-tap Catmull-Rom Type-0 Chroma** shader (zero extra passes, fast Chilliant cubic `sRGB ↔ Linear` polynomial with zero SFU `pow()` stalls).
 
@@ -136,7 +179,7 @@ When streaming `1920×1080` or connecting to an unmodified Sunshine host, Artemi
 
 ---
 
-## 5. Post-FX Filter Audit (Why Deblock, Deband, & RCAS Were Removed/Disabled)
+## 6. Post-FX Filter Audit (Deblock, Deband, & RCAS)
 
 Tested on `100 Mbps` & `50 Mbps` 10-bit HEVC streams before migrating to `4:4:4`:
 
@@ -145,17 +188,17 @@ Tested on `100 Mbps` & `50 Mbps` 10-bit HEVC streams before migrating to `4:4:4`
 | Base (`LinY L3 + 4-tap C + Inline Dither`) | 38.17 | 94.82 | 1.939 | 1 pass | Clean neutral baseline |
 | `+ Deblock 30%` *(2nd pass)* | 38.26 | 94.45 | 1.915 | +2nd pass | **Removed** — softens `4:4:4` detail & costs a full GPU pass |
 | `+ Deband (2/255)` *(2nd pass)* | 38.17 | 94.80 | 1.938 | +2nd pass | **Removed** — `v1.1.0` hits `CAMBI = 0.032` with inline 60 Hz TPDF dither at 0 extra passes |
-| `+ RCAS 15%` *(2nd pass)* | 38.00 | 95.87 | 1.961 | +1.2 ms | **Default OFF** — lowers true fidelity and doubles GPU pass time at `153 MHz` |
+| `+ RCAS 15–25%` *(2nd pass)* | 38.00 | 95.87 | 1.961 | +1.0 ms | **Default OFF (`v1.2.0` static-IGN fixed)** — optional crispness (`2.79 ms` total GPU @ `153 MHz`) with zero shimmer |
 | `- Inline Dither` | 38.21 | — | 1.936 | 0 ms | **Upgraded to 60 Hz TPDF in `v1.1.0`** — `+0.99 dB` 4-frame calm PSNR, eliminates 8-bit banding |
 
 ---
 
-## 6. Thermal, Fan, & Mariko Underclock Telemetry (`1440p60` `4:4:4`)
+## 7. Thermal, Fan, & Mariko Underclock Telemetry (`1440p60` `4:4:4`)
 
 ### Root Cause of Fan Spin-Up
 The initial `NvdecDfs` target threshold (`4.0 ms`) pinned Mariko NVDEC at **`979.2 MHz`** 100% of the time, forcing Tegra X1's shared `VDD_CORE` voltage rail to maximum and spinning up the Switch fan within 2–3 minutes.
 
-Retuning `NvdecDfs` in [`HandheldFilter.hpp`](../app/src/streaming/video/deko3d/HandheldFilter.hpp) to target the **`384–716.8 MHz` efficiency knee** (`step up > 8.0 ms`, `step down < 6.0 ms`, `844.8 MHz` emergency ceiling only if `> 10.5 ms`) dropped steady-state NVDEC clocks from **`979 MHz → 556–652 MHz`** with **`0` drops** and dramatically quieter fans.
+Retuning `NvdecDfs` in [`HandheldFilter.hpp`](../app/src/streaming/video/deko3d/HandheldFilter.hpp) to target the **`537.6–716.8 MHz` efficiency knee** (`652.8 MHz` start, `537.6 MHz` floor, 1-tick step-up `> 6.5 ms` avg / `> 9.5 ms` spike, step down `< 4.5 ms`, `844.8 MHz` emergency ceiling only if `> 9.5 ms` avg or `> 13 ms` spike) keeps NVDEC cleanly inside **`537–716 MHz`** with **`0` drops**, **`0` decode-ramp hitches**, and dramatically quieter fans.
 
 ### Live Mariko Clock Sweep (`sys-clk` on HOS 22.1.0, `1440p60` `4:4:4`)
 

@@ -44,23 +44,22 @@ static int ArtemisSendControllerMotionEvent(uint8_t controllerNumber,
     const auto& options =
         artemis::input::SwitchMotionPolicyStore::instance().get();
 
-    const bool handheldFallback = controllerNumber == UINT8_MAX;
-    const auto source = handheldFallback
-        ? artemis::input::MotionSource::Console
-        : artemis::input::MotionSource::JoyCon;
+    // Handheld NpadHandheld SixAxis is real Joy-Con motion (tagged -1 /
+    // UINT8_MAX by Borealis), not an unsupported console fallback. Forward it
+    // whenever gamepad motion sensors are enabled, matching Pro/detached pads.
+    const bool handheldSource = controllerNumber == UINT8_MAX;
     const uint64_t nowMs = steadyNowMs();
     const bool gyro = motionType == LI_MOTION_TYPE_GYRO;
-    const int motionSlot = handheldFallback ? 0 : static_cast<int>(controllerNumber);
+    const int motionSlot = handheldSource ? 0 : static_cast<int>(controllerNumber);
     artemis::input::ControllerDiagnostics::instance().recordMotion(
-        motionSlot, gyro, x, y, z, handheldFallback, nowMs);
+        motionSlot, gyro, x, y, z, false, nowMs);
 
-    if (!motionFallbackGate.shouldForward(source, nowMs, handheldFallback,
-                                          options)) {
+    if (!options.allowGamepadMotionSensors) {
         return 0;
     }
 
     return LiSendControllerMotionEvent(
-        handheldFallback ? 0 : controllerNumber, motionType, x, y, z);
+        static_cast<uint8_t>(motionSlot), motionType, x, y, z);
 }
 
 // All includes used by InputManagerLegacy.inc are already loaded above, so this
@@ -106,9 +105,21 @@ void MoonlightInputManager::fastPollLoop() {
         padUpdate(&pads[i]);
     }
 
+    HidSixAxisSensorHandle motionHandles[4]{};
+    hidGetSixAxisSensorHandles(&motionHandles[0], 1, HidNpadIdType_Handheld, HidNpadStyleTag_NpadHandheld);
+    hidGetSixAxisSensorHandles(&motionHandles[1], 1, HidNpadIdType_No1, HidNpadStyleTag_NpadFullKey);
+    hidGetSixAxisSensorHandles(&motionHandles[2], 2, HidNpadIdType_No1, HidNpadStyleTag_NpadJoyDual);
+    for (auto& h : motionHandles)
+        hidStartSixAxisSensor(h);
+    uint64_t lastMotionSample = 0;
+    uint32_t lastMotionHandleVal = 0;
+    unsigned motionTickDivider = 0;
+
     while (!m_fastPollStop.load(std::memory_order_acquire)) {
         if (!handheld::fastInput ||
             !m_fastPollActive.load(std::memory_order_acquire)) {
+            lastMotionSample = 0;
+            motionTickDivider = 0;
             svcSleepThread(16'000'000ULL);
             continue;
         }
@@ -117,6 +128,8 @@ void MoonlightInputManager::fastPollLoop() {
 
         if (!handheld::fastInput ||
             !m_fastPollActive.load(std::memory_order_acquire)) {
+            lastMotionSample = 0;
+            motionTickDivider = 0;
             continue;
         }
 
@@ -189,27 +202,18 @@ void MoonlightInputManager::fastPollLoop() {
             if (guideCombo || (lastGamepadStates[slot].buttonFlags & SPECIAL_FLAG))
                 continue;
 
-            float leftXAxis = controller.axes[brls::LEFT_X];
-            float leftYAxis = controller.axes[brls::LEFT_Y];
-            float rightXAxis = controller.axes[brls::RIGHT_X];
-            float rightYAxis = controller.axes[brls::RIGHT_Y];
-
-            const float leftDeadzone = Settings::instance().get_deadzone_stick_left();
-            if (leftDeadzone > 0) {
-                const float mag = fsqrt_(leftXAxis * leftXAxis + leftYAxis * leftYAxis);
-                const auto scaled = artemis::input::applyRadialDeadzone(
-                    leftXAxis, leftYAxis, mag, leftDeadzone);
-                leftXAxis = scaled.x;
-                leftYAxis = scaled.y;
-            }
-            const float rightDeadzone = Settings::instance().get_deadzone_stick_right();
-            if (rightDeadzone > 0) {
-                const float mag = fsqrt_(rightXAxis * rightXAxis + rightYAxis * rightYAxis);
-                const auto scaled = artemis::input::applyRadialDeadzone(
-                    rightXAxis, rightYAxis, mag, rightDeadzone);
-                rightXAxis = scaled.x;
-                rightYAxis = scaled.y;
-            }
+            const auto leftScaled = artemis::input::applyStickResponse(
+                controller.axes[brls::LEFT_X], controller.axes[brls::LEFT_Y],
+                Settings::instance().get_deadzone_stick_left(),
+                Settings::instance().get_anti_deadzone_stick_left());
+            const auto rightScaled = artemis::input::applyStickResponse(
+                controller.axes[brls::RIGHT_X], controller.axes[brls::RIGHT_Y],
+                Settings::instance().get_deadzone_stick_right(),
+                Settings::instance().get_anti_deadzone_stick_right());
+            const float leftXAxis = leftScaled.x;
+            const float leftYAxis = leftScaled.y;
+            const float rightXAxis = rightScaled.x;
+            const float rightYAxis = rightScaled.y;
 
             GamepadState state{
                 .buttonFlags = 0,
@@ -250,6 +254,102 @@ void MoonlightInputManager::fastPollLoop() {
                     state.rightStickX, state.rightStickY);
             }
         }
+
+        // Poll SixAxis at 100 Hz (every 5x 2ms ticks), box-averaging all fresh
+        // 200 Hz IMU samples since the previous send to eliminate aliasing and
+        // match Sunshine's requested 100 Hz rate with proper m/s^2 gravity.
+        if (++motionTickDivider >= 5) {
+            motionTickDivider = 0;
+            if (artemis::input::SwitchMotionPolicyStore::instance()
+                    .get()
+                    .allowGamepadMotionSensors) {
+                HidSixAxisSensorHandle activeHandle{};
+                bool hasHandle = false;
+                if (hasHandheld) {
+                    activeHandle = motionHandles[0];
+                    hasHandle = true;
+                } else {
+                    const uint64_t style = pads[0].style_set;
+                    if (style & HidNpadStyleTag_NpadFullKey) {
+                        activeHandle = motionHandles[1];
+                        hasHandle = true;
+                    } else if (style & HidNpadStyleTag_NpadJoyDual) {
+                        const u64 attrib = padGetAttributes(&pads[0]);
+                        if (attrib & HidNpadAttribute_IsRightConnected) {
+                            activeHandle = motionHandles[3];
+                            hasHandle = true;
+                        } else if (attrib & HidNpadAttribute_IsLeftConnected) {
+                            activeHandle = motionHandles[2];
+                            hasHandle = true;
+                        }
+                    }
+                }
+
+                if (hasHandle) {
+                    if (activeHandle.type_value != lastMotionHandleVal) {
+                        lastMotionHandleVal = activeHandle.type_value;
+                        lastMotionSample = 0;
+                    }
+                    HidSixAxisSensorState samples[16]{};
+                    const size_t n =
+                        hidGetSixAxisSensorStates(activeHandle, samples, 16);
+                    float sumAx = 0.0f, sumAy = 0.0f, sumAz = 0.0f;
+                    float sumGx = 0.0f, sumGy = 0.0f, sumGz = 0.0f;
+                    int used = 0;
+                    uint64_t maxSample = lastMotionSample;
+
+                    for (size_t i = 0; i < n; ++i) {
+                        const auto& s = samples[i];
+                        if (!(s.attributes & HidSixAxisSensorAttribute_IsConnected))
+                            continue;
+                        if (lastMotionSample != 0 && s.sampling_number <= lastMotionSample)
+                            continue;
+                        const auto& a = s.acceleration;
+                        const auto& g = s.angular_velocity;
+                        if (a.x == 0.0f && a.y == 0.0f &&
+                            (a.z == 0.0f || a.z == -1.0f) &&
+                            g.x == 0.0f && g.y == 0.0f && g.z == 0.0f)
+                            continue;
+
+                        sumAx += a.x;
+                        sumAy += a.y;
+                        sumAz += a.z;
+                        sumGx += g.x;
+                        sumGy += g.y;
+                        sumGz += g.z;
+                        ++used;
+                        if (s.sampling_number > maxSample)
+                            maxSample = s.sampling_number;
+                        // On first read after activation, take only the newest
+                        // sample instead of averaging stale pre-stream history.
+                        if (lastMotionSample == 0)
+                            break;
+                    }
+
+                    if (used > 0) {
+                        lastMotionSample = maxSample;
+                        const float inv = 1.0f / static_cast<float>(used);
+                        constexpr float kGravity = 9.80665f;
+                        constexpr float kTurnsToDeg = 360.0f;
+                        const float ax = sumAx * inv;
+                        const float ay = sumAy * inv;
+                        const float az = sumAz * inv;
+                        const float gx = sumGx * inv;
+                        const float gy = sumGy * inv;
+                        const float gz = sumGz * inv;
+                        ArtemisSendControllerMotionEvent(
+                            0, LI_MOTION_TYPE_ACCEL,
+                            -ax * kGravity, -az * kGravity, ay * kGravity);
+                        ArtemisSendControllerMotionEvent(
+                            0, LI_MOTION_TYPE_GYRO,
+                            gx * kTurnsToDeg, gz * kTurnsToDeg, -gy * kTurnsToDeg);
+                    }
+                }
+            }
+        }
     }
+
+    for (auto& h : motionHandles)
+        hidStopSixAxisSensor(h);
 #endif
 }

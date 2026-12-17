@@ -953,11 +953,18 @@ OptionsTab::OptionsTab(StreamingView* streamView) : streamView(streamView) {
                               Settings::instance().set_handheld_hud(on);
                               Settings::instance().save();
                           });
+    handheldPacingLog->init("Pacing metrics log (pacing.csv)",
+                            handheld::pacingMetrics, [](bool on) {
+                                handheld::pacingMetrics = on;
+                                Settings::instance().set_pacing_metrics(on);
+                                Settings::instance().save();
+                            });
 #else
     handheldFilter->setVisibility(Visibility::GONE);
     handheldHevc10Bit->setVisibility(Visibility::GONE);
     handheldNvdecBoost->setVisibility(Visibility::GONE);
     handheldLatency->setVisibility(Visibility::GONE);
+    handheldPacingLog->setVisibility(Visibility::GONE);
 #endif
     optionsLowLatencyPacing->init(
         "artemis/settings/low_latency_pacing"_i18n,

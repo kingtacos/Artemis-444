@@ -1,8 +1,8 @@
 diff --git a/library/lib/platforms/switch/switch_input.cpp b/library/lib/platforms/switch/switch_input.cpp
-index 195b4c35..f4518c8f 100644
+index 195b4c3..f39ac5d 100644
 --- a/library/lib/platforms/switch/switch_input.cpp
 +++ b/library/lib/platforms/switch/switch_input.cpp
-@@ -462,6 +462,10 @@ void SwitchInputManager::handleControllerSensors()
+@@ -462,36 +462,51 @@ void SwitchInputManager::handleControllerSensors()
  {
      HidSixAxisSensorState sixaxis = { 0 };
  
@@ -11,23 +11,61 @@ index 195b4c35..f4518c8f 100644
 +    // player-one controller without changing Borealis' public event ABI.
 +    const int motionSourceIndex = padStateHandheld.active_handheld ? -1 : 0;
      uint64_t style_set = padGetStyleSet(&padsState[0]);
++    size_t count = 0;
      if (padStateHandheld.active_handheld)
-         hidGetSixAxisSensorStates(this->m_six_axis_sensor_handle[0], &sixaxis, 1);
-@@ -478,7 +482,7 @@ void SwitchInputManager::handleControllerSensors()
+-        hidGetSixAxisSensorStates(this->m_six_axis_sensor_handle[0], &sixaxis, 1);
++        count = hidGetSixAxisSensorStates(this->m_six_axis_sensor_handle[0], &sixaxis, 1);
+     else if (style_set & HidNpadStyleTag_NpadFullKey)
+-        hidGetSixAxisSensorStates(this->m_six_axis_sensor_handle[1], &sixaxis, 1);
++        count = hidGetSixAxisSensorStates(this->m_six_axis_sensor_handle[1], &sixaxis, 1);
+     else if (style_set & HidNpadStyleTag_NpadJoyDual)
+     {
+-        // For JoyDual, read from either the Left or Right Joy-Con depending on which is/are connected
++        // Prefer Right Joy-Con in JoyDual mode (matching Switch native games and SDL).
+         u64 attrib = padGetAttributes(&padsState[0]);
+-        if (attrib & HidNpadAttribute_IsLeftConnected)
+-            hidGetSixAxisSensorStates(this->m_six_axis_sensor_handle[2], &sixaxis, 1);
+-        else if (attrib & HidNpadAttribute_IsRightConnected)
+-            hidGetSixAxisSensorStates(this->m_six_axis_sensor_handle[3], &sixaxis, 1);
++        if (attrib & HidNpadAttribute_IsRightConnected)
++            count = hidGetSixAxisSensorStates(this->m_six_axis_sensor_handle[3], &sixaxis, 1);
++        else if (attrib & HidNpadAttribute_IsLeftConnected)
++            count = hidGetSixAxisSensorStates(this->m_six_axis_sensor_handle[2], &sixaxis, 1);
      }
  
++    if (count == 0 || !(sixaxis.attributes & HidSixAxisSensorAttribute_IsConnected))
++        return;
++
++    const auto& a = sixaxis.acceleration;
++    const auto& g = sixaxis.angular_velocity;
++    if (a.x == 0.0f && a.y == 0.0f && (a.z == 0.0f || a.z == -1.0f) &&
++        g.x == 0.0f && g.y == 0.0f && g.z == 0.0f)
++        return;
++
++    constexpr float kGravity = 9.80665f;
      auto accelState = SensorEvent{
 -        0,
 +        motionSourceIndex,
          SensorEventType::ACCEL,
-         { -sixaxis.acceleration.x,
-           -sixaxis.acceleration.z,
-@@ -487,7 +491,7 @@ void SwitchInputManager::handleControllerSensors()
+-        { -sixaxis.acceleration.x,
+-          -sixaxis.acceleration.z,
+-          sixaxis.acceleration.y
++        { -a.x * kGravity,
++          -a.z * kGravity,
++          a.y * kGravity
+         },
          0
      };
      auto gyroState = SensorEvent{
 -        0,
 +        motionSourceIndex,
          SensorEventType::GYRO,
-         { static_cast<float>(sixaxis.angular_velocity.x * 2.0f * M_PI),
-           static_cast<float>(sixaxis.angular_velocity.z * 2.0f * M_PI),
+-        { static_cast<float>(sixaxis.angular_velocity.x * 2.0f * M_PI),
+-          static_cast<float>(sixaxis.angular_velocity.z * 2.0f * M_PI),
+-          static_cast<float>(-sixaxis.angular_velocity.y * 2.0f * M_PI)
++        { static_cast<float>(g.x * 2.0f * M_PI),
++          static_cast<float>(g.z * 2.0f * M_PI),
++          static_cast<float>(-g.y * 2.0f * M_PI)
+         },
+         0 };
+     getControllerSensorStateChanged()->fire(accelState);

@@ -1,12 +1,12 @@
-# Recommended Sunshine NVENC settings for Artemis-444 v1.1.0
+# Recommended Sunshine NVENC settings for Artemis-444 v1.2.0
 # Merge into: C:\Program Files\Sunshine\config\sunshine.conf
 #
 # Notes:
-# - nvenc_preset = 7 + full_res two-pass maximizes 6-plane folded 4:4:4 fidelity
+# - nvenc_preset = 7 + full_res two-pass maximizes 4-plane Tri2Y + S-Chroma 4:4:4 fidelity
 #   while staying comfortably within 60 fps real-time encode budgets on RTX 30/40/50 GPUs.
 # - nvenc_spatial_aq = disabled: Spatial AQ lowers bitrate on textured/high-contrast
-#   blocks, which hurts folded Tri4Y / Tri3C triangle-wave planes (-0.16 to -0.23 dB
-#   in shadows). Turning SAQ off improves both overall and dark-scene fidelity.
+#   blocks, which hurts folded Tri2Y triangle-wave planes. Turning SAQ off improves both
+#   overall and dark-scene fidelity.
 # - fec_percentage = 5 (down from 20) frees ~15% extra Wi-Fi headroom on clean 5 GHz LANs
 #   (raise back to 10-20 if your Wi-Fi link has packet loss).
 # - nvenc_vbv_increase = 150 gives sudden camera pans and scene cuts generous VBV headroom.

@@ -860,6 +860,9 @@ int FFmpegVideoDecoder::submit_decode_unit(PDECODE_UNIT decode_unit) {
                 std::chrono::duration<double, std::milli>(after_decode -
                                                           before_decode)
                     .count();
+#if defined(PLATFORM_SWITCH) && defined(BOREALIS_USE_DEKO3D)
+            handheld::pacing.recordDecodeMs(static_cast<float>(decodeMs));
+#endif
             // Accumulate microseconds for precision; averages convert to ms.
             m_video_decode_stats_progress.current_decode_time +=
                 static_cast<uint32_t>(std::max(0.0, decodeMs) * 1000.0);

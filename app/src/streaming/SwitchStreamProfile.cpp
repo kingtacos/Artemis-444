@@ -46,8 +46,8 @@ ValidationResult SwitchStreamProfile::validate(const StreamProfile& profile) {
         fail("resolution exceeds the Switch 1080p decode pixel budget");
     if (!validFps(profile.fps))
         fail("fps must be 30, 40, 60, 90, or 120");
-    if (profile.bitrateKbps < 1000 || profile.bitrateKbps > 200000)
-        fail("bitrate must be between 1 and 200 Mbps");
+    if (profile.bitrateKbps < 1000 || profile.bitrateKbps > 300000)
+        fail("bitrate must be between 1 and 300 Mbps");
     if (!validDecoderThreads(profile.decoderThreads))
         fail("decoder threads must be 0, 2, 3, or 4");
     if (!validCodec(profile.codec))
@@ -66,7 +66,7 @@ StreamProfile SwitchStreamProfile::normalized(StreamProfile profile) {
         profile.width = std::max(360, static_cast<int>(profile.width * scale) & ~1);
         profile.height = std::max(360, static_cast<int>(profile.height * scale) & ~1);
     }
-    profile.bitrateKbps = std::clamp(profile.bitrateKbps, 1000, 200000);
+    profile.bitrateKbps = std::clamp(profile.bitrateKbps, 1000, 300000);
     if (!validFps(profile.fps))
         profile.fps = nearestFps(profile.fps);
     if (!validDecoderThreads(profile.decoderThreads)) profile.decoderThreads = 2;

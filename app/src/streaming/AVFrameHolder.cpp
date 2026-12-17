@@ -244,8 +244,13 @@ AVFrame* AVFrameQueue::pop(bool* consumed) {
     const auto now = std::chrono::steady_clock::now();
 
 #if defined(PLATFORM_SWITCH) && defined(BOREALIS_USE_DEKO3D)
-    // Zero-wait immediate release + true JIT Late-Latch (or VSync-OFF
-    // event-driven wakeup so swapInterval=0 never busy-spins on stale frames).
+    // Switch frame pacing:
+    //  - Respects frames_queue_size (1 = lowest-latency newest-frame; >=2 = FIFO
+    //    jitter cushion keeping up to frames_queue_size frames without trimming).
+    //  - NEVER discards a ready frame via carryover-snap (which caused
+    //    skip->repeat judder on normal +/-2ms Wi-Fi jitter & 60 Hz clock drift).
+    //  - Only waits when queue.empty(), anchored to the real VSync start time
+    //    and real full-frame GPU p95 (including RCAS) so we never miss VSync.
     if (handheld::zeroWait || handheld::disableVsync) {
         if (handheld::disableVsync) {
             if (queue.empty()) {
@@ -253,54 +258,27 @@ AVFrame* AVFrameQueue::pop(bool* consumed) {
                     lock, std::chrono::milliseconds(42),
                     [this] { return !queue.empty(); });
             }
-        } else if (handheld::lateLatch) {
+        } else if (handheld::lateLatch && queue.empty()) {
             const float framePeriodMs =
                 (streamFps > 0) ? (1000.0f / static_cast<float>(streamFps))
                                 : 16.6667f;
             const float gpuMs = handheld::timing.count
-                ? handheld::timing.p95 : 5.2f;
-            // With double-buffered swapchain, pop() runs right after VSync.
-            // Leave 3.0 ms safety margin above GPU p95 for HUD + present + jitter.
+                ? handheld::timing.p95 : 4.5f;
+            const float elapsedMs = handheld::pacing.alreadyElapsedMs(now);
+            // Leave 3.0 ms safety margin above measured full-frame GPU p95 for
+            // NanoVG + present + jitter, and subtract any time already elapsed
+            // since the last VSync anchor.
             const float budgetMs =
-                std::clamp(framePeriodMs - (gpuMs + 3.0f), 0.0f, 9.5f);
+                std::clamp(framePeriodMs - elapsedMs - (gpuMs + 3.0f), 0.0f, 10.5f);
             if (budgetMs >= 0.5f) {
+                handheld::pacing.llWaits.fetch_add(1, std::memory_order_relaxed);
+                m_frameReadyCv.wait_for(
+                    lock,
+                    std::chrono::microseconds(
+                        static_cast<int64_t>(budgetMs * 1000.0f)),
+                    [this] { return !queue.empty(); });
                 if (queue.empty()) {
-                    m_frameReadyCv.wait_for(
-                        lock,
-                        std::chrono::microseconds(
-                            static_cast<int64_t>(budgetMs * 1000.0f)),
-                        [this] { return !queue.empty(); });
-                } else if (queue.size() == 1) {
-                    // If the queued frame is an older carryover from the previous
-                    // VSync interval and the next decoded frame is due inside our
-                    // JIT window before GPU submit must start, wait for it so
-                    // 60 Hz clock drift cannot lock queue_ms at 10-16 ms.
-                    const float ageMs = static_cast<float>(
-                        std::chrono::duration_cast<std::chrono::microseconds>(
-                            now - queue.back().decodeDone).count()) / 1000.0f;
-                    const float expectedUntilNextMs =
-                        std::max(0.0f, framePeriodMs - ageMs);
-                    // Use a 2.0 ms hysteresis band below budgetMs so phases
-                    // hovering near the deadline never ping-pong undr/skip.
-                    const float snapThresholdMs =
-                        std::max(0.0f, budgetMs - 2.0f);
-                    if (ageMs >= 0.0f &&
-                        expectedUntilNextMs <= snapThresholdMs) {
-                        const float waitMs =
-                            std::min(budgetMs, expectedUntilNextMs + 1.5f);
-                        if (waitMs >= 0.5f) {
-                            const AVFrame* staleFrame = queue.back().frame;
-                            m_frameReadyCv.wait_for(
-                                lock,
-                                std::chrono::microseconds(
-                                    static_cast<int64_t>(waitMs * 1000.0f)),
-                                [this, staleFrame] {
-                                    return queue.size() > 1 ||
-                                           (!queue.empty() &&
-                                            queue.back().frame != staleFrame);
-                                });
-                        }
-                    }
+                    handheld::pacing.llMisses.fetch_add(1, std::memory_order_relaxed);
                 }
             }
         }
@@ -313,7 +291,9 @@ AVFrame* AVFrameQueue::pop(bool* consumed) {
             return bufferFrame;
         }
 
-        while (queue.size() > 1) {
+        const size_t configuredDepth =
+            std::max<size_t>(Settings::instance().frames_queue_size(), 1);
+        while (queue.size() > configuredDepth) {
             AVFrame* dropped = queue.front().frame;
             queue.pop_front();
             recycleFrame(freeQueue, dropped);

@@ -3,6 +3,8 @@
 #include <arpa/inet.h>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -13,6 +15,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 extern "C" {
+#include <switch/kernel/svc.h>
 #include <switch/services/applet.h>
 #include <switch/services/mm.h>
 #include <switch/services/nifm.h>
@@ -34,6 +37,7 @@ inline bool nvdecMaxClock = true;
 inline bool disableVsync = false;
 inline bool fastInput = true;
 inline bool hud = false;
+inline bool pacingMetrics = false;
 inline bool netDebug = false;
 inline bool strictSync = false;
 inline bool active = false;
@@ -226,9 +230,10 @@ struct NvdecDfs {
         268800000u, 384000000u, 460800000u, 537600000u,
         652800000u, 716800000u, 844800000u, 979200000u
     };
-    static constexpr size_t kStartIdx = 3;   // 537.6 MHz efficiency knee
+    static constexpr size_t kFloorIdx = 3;   // 537.6 MHz floor (never underclock to 384 MHz on 1440p)
+    static constexpr size_t kStartIdx = 4;   // 652.8 MHz start for instant 200 Mbps 10-bit headroom
     static constexpr size_t kMaxCoolIdx = 5; // 716.8 MHz cool cap (avoids 979 MHz VDD_CORE heat cliff)
-    static constexpr size_t kMaxEmergIdx = 6;// 844.8 MHz emergency ceiling only if > 10.5 ms decode
+    static constexpr size_t kMaxEmergIdx = 6;// 844.8 MHz emergency ceiling only if > 9.5 ms avg or > 13 ms spike
     bool initialized = false;
     bool activeReq = false;
     MmuRequest req{};
@@ -284,25 +289,28 @@ struct NvdecDfs {
         }
     }
 
-    void tick(float decodeMs, uint64_t nowMs) {
+    void tick(float decodeMs, float decSpikeMs, uint64_t nowMs) {
         if (!activeReq || decodeMs <= 0.05f) return;
         if (lastTickMs != 0 && nowMs - lastTickMs < 250) return;
         lastTickMs = nowMs;
 
-        const float upThreshMs = (idx >= kMaxCoolIdx) ? 10.5f : 8.0f;
-        const float downThreshMs = (idx > kMaxCoolIdx) ? 8.5f : 6.0f;
-        if (decodeMs > upThreshMs) {
+        const bool emergency = (decodeMs > 9.5f || decSpikeMs > 13.0f);
+        const bool hot = emergency || (decodeMs > 6.5f || decSpikeMs > 9.5f);
+        const bool cool = (decodeMs < 4.5f && decSpikeMs < 7.0f);
+        if (hot) {
             upStreak++;
             downStreak = 0;
-            const size_t maxAllowed = (decodeMs > 10.5f) ? kMaxEmergIdx : kMaxCoolIdx;
-            if (upStreak >= 2 && idx < maxAllowed) {
+            const size_t maxAllowed = emergency ? kMaxEmergIdx : kMaxCoolIdx;
+            // Step up on the very first hot tick so 200 Mbps scene transitions
+            // never suffer a 2-second decode ramp stutter.
+            if (upStreak >= 1 && idx < maxAllowed) {
                 upStreak = 0;
                 setBin(idx + 1);
             }
-        } else if (decodeMs < downThreshMs) {
+        } else if (cool) {
             downStreak++;
             upStreak = 0;
-            if (downStreak >= 6 && idx > 1) { // floor at 384 MHz so sudden bursts never stutter
+            if (downStreak >= 12 && idx > kFloorIdx) {
                 downStreak = 0;
                 setBin(idx - 1);
             }
@@ -318,12 +326,220 @@ inline void applyNvdecBoost(bool enable) {
     nvdecDfs.enable(enable);
 }
 
-inline void updateNvdecDfs(float decodeMs, uint64_t nowMs) {
-    nvdecDfs.tick(decodeMs, nowMs);
+inline void updateNvdecDfs(float decodeMs, float decSpikeMs, uint64_t nowMs) {
+    nvdecDfs.tick(decodeMs, decSpikeMs, nowMs);
 }
+
+struct PacingSnapshot {
+    float dtP50 = 0.0f;
+    float dtP95 = 0.0f;
+    float dtP99 = 0.0f;
+    float dtMax = 0.0f;
+    uint32_t hitches22Sec = 0;
+    uint64_t hitchesTotal = 0;
+    uint64_t framesTotal = 0;
+    uint32_t llWaitsSec = 0;
+    uint32_t llMissesSec = 0;
+    float decP95 = 0.0f;
+    float decMax = 0.0f;
+    bool valid = false;
+};
+
+struct PacingTracker {
+    using clock = std::chrono::steady_clock;
+
+    // Render-thread state
+    bool hasLastFrame = false;
+    clock::time_point lastFrameTp{};
+    clock::time_point vsyncAnchorTp{};
+    bool hasVsyncAnchor = false;
+    std::array<float, 128> dtBuf{};
+    size_t dtCount = 0;
+    uint32_t hitches22Cur = 0;
+    uint64_t hitchesTotal = 0;
+    uint64_t framesTotal = 0;
+    PacingSnapshot lastSnap{};
+
+    // Cross-thread decode-time ring + late-latch counters
+    std::mutex decMtx;
+    std::array<float, 128> decBuf{};
+    size_t decCount = 0;
+    float decSpikeWindow = 0.0f;
+    std::atomic<uint32_t> llWaits{0};
+    std::atomic<uint32_t> llMisses{0};
+
+    void reset() {
+        hasLastFrame = false;
+        hasVsyncAnchor = false;
+        dtCount = 0;
+        hitches22Cur = 0;
+        hitchesTotal = 0;
+        framesTotal = 0;
+        lastSnap = {};
+        llWaits.store(0, std::memory_order_relaxed);
+        llMisses.store(0, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lk(decMtx);
+        decCount = 0;
+        decSpikeWindow = 0.0f;
+    }
+
+    // Called at the start of StreamingView::draw() right after acquireImage().
+    void onFrameStart(clock::time_point now, float framePeriodMs) {
+        if (hasLastFrame) {
+            const float dtMs = static_cast<float>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    now - lastFrameTp).count()) / 1000.0f;
+            // Ignore long suspend/focus pauses (>250 ms).
+            if (dtMs > 0.1f && dtMs < 250.0f) {
+                if (dtCount < dtBuf.size()) {
+                    dtBuf[dtCount++] = dtMs;
+                }
+                framesTotal++;
+                if (dtMs > 22.0f) {
+                    hitches22Cur++;
+                    hitchesTotal++;
+                }
+                // Update VSync phase anchor: if acquireImage() returned right
+                // after a clean VSync (dt within [0.75T, 1.35T]), snap anchor
+                // to now; if it returned early mid-interval (<0.75T), keep the
+                // prior anchor so pop() knows how much interval already elapsed.
+                if (!hasVsyncAnchor || dtMs >= framePeriodMs * 0.75f) {
+                    vsyncAnchorTp = now;
+                    hasVsyncAnchor = true;
+                }
+            } else {
+                vsyncAnchorTp = now;
+                hasVsyncAnchor = true;
+            }
+        } else {
+            vsyncAnchorTp = now;
+            hasVsyncAnchor = true;
+        }
+        lastFrameTp = now;
+        hasLastFrame = true;
+    }
+
+    float alreadyElapsedMs(clock::time_point now) const {
+        if (!hasVsyncAnchor) return 0.0f;
+        const float ms = static_cast<float>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                now - vsyncAnchorTp).count()) / 1000.0f;
+        return std::clamp(ms, 0.0f, 16.0f);
+    }
+
+    void recordDecodeMs(float ms) {
+        if (ms < 0.0f || ms > 250.0f) return;
+        std::lock_guard<std::mutex> lk(decMtx);
+        if (decCount < decBuf.size()) {
+            decBuf[decCount++] = ms;
+        }
+        if (ms > decSpikeWindow) decSpikeWindow = ms;
+    }
+
+    float consumeDecSpikeMs() {
+        std::lock_guard<std::mutex> lk(decMtx);
+        const float v = decSpikeWindow;
+        decSpikeWindow = 0.0f;
+        return v;
+    }
+
+    PacingSnapshot flushSecond() {
+        PacingSnapshot s{};
+        s.hitches22Sec = hitches22Cur;
+        s.hitchesTotal = hitchesTotal;
+        s.framesTotal = framesTotal;
+        s.llWaitsSec = llWaits.exchange(0, std::memory_order_relaxed);
+        s.llMissesSec = llMisses.exchange(0, std::memory_order_relaxed);
+
+        if (dtCount > 0) {
+            std::sort(dtBuf.begin(), dtBuf.begin() + dtCount);
+            auto pct = [&](double p) {
+                const size_t idx = std::min<size_t>(
+                    dtCount - 1,
+                    static_cast<size_t>(std::floor(p * static_cast<double>(dtCount - 1))));
+                return dtBuf[idx];
+            };
+            s.dtP50 = pct(0.50);
+            s.dtP95 = pct(0.95);
+            s.dtP99 = pct(0.99);
+            s.dtMax = dtBuf[dtCount - 1];
+            s.valid = true;
+        }
+        dtCount = 0;
+        hitches22Cur = 0;
+
+        {
+            std::lock_guard<std::mutex> lk(decMtx);
+            if (decCount > 0) {
+                std::sort(decBuf.begin(), decBuf.begin() + decCount);
+                const size_t idx95 = std::min<size_t>(
+                    decCount - 1,
+                    static_cast<size_t>(std::floor(0.95 * static_cast<double>(decCount - 1))));
+                s.decP95 = decBuf[idx95];
+                s.decMax = decBuf[decCount - 1];
+                decCount = 0;
+            }
+        }
+
+        lastSnap = s;
+        return s;
+    }
+};
+inline PacingTracker pacing;
+
+struct PacingCsvLogger {
+    std::mutex mtx;
+    FILE* fp = nullptr;
+    unsigned rowsSinceFlush = 0;
+
+    void start(const std::string& dir) {
+        std::lock_guard<std::mutex> lk(mtx);
+        stopLocked();
+        if (dir.empty()) return;
+        const std::string cur = dir + "/pacing.csv";
+        const std::string prev = dir + "/pacing.prev.csv";
+        ::remove(prev.c_str());
+        ::rename(cur.c_str(), prev.c_str());
+        fp = ::fopen(cur.c_str(), "w");
+        if (fp) {
+            static constexpr const char* kHdr =
+                "t_s,ren_fps,dt_p50,dt_p95,dt_p99,dt_max,hitch22,hitch_tot,"
+                "rep_s,skip_s,ll_wait,ll_miss,gpu_avg,gpu_p95,"
+                "dec_avg,dec_p95,dec_max,nvdec_mhz,q_ms,client_ms,q_size,net_drops,mbps\n";
+            std::fwrite(kHdr, 1, std::strlen(kHdr), fp);
+            std::fflush(fp);
+        }
+        rowsSinceFlush = 0;
+    }
+
+    void logRow(const std::string& row) {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (!fp) return;
+        std::fwrite(row.c_str(), 1, row.size(), fp);
+        if ((++rowsSinceFlush % 2) == 0) {
+            std::fflush(fp);
+        }
+    }
+
+    void stop() {
+        std::lock_guard<std::mutex> lk(mtx);
+        stopLocked();
+    }
+
+  private:
+    void stopLocked() {
+        if (fp) {
+            std::fflush(fp);
+            ::fclose(fp);
+            fp = nullptr;
+        }
+    }
+};
+inline PacingCsvLogger pacingLogger;
 
 inline void shutdown() {
     telemetry.stop();
+    pacingLogger.stop();
     nvdecDfs.shutdown();
 }
 

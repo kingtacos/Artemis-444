@@ -4,6 +4,54 @@ Full catalog of all changes compared to upstream **[Artemis-Switch v1.5.5](https
 
 ---
 
+## v1.2.0 — `Tri2Y + S-Chroma` 4:4:4 Pipeline, Zero-Shimmer RCAS, 100 Hz Handheld Gyro, Joy-Con Anti-Deadzone & Zero-Hitch Frame Pacing
+
+Major visual, input, and frame-pacing release replacing `v1.1.x`'s 6-plane `SqrtRGB Tri4Y/3C` wire format with a cleaner **4-plane `sRGB → BT.709 Tri2Y + S-Chroma` (`Flat U/V = 0.5`)** container that supports both **10-bit HEVC Main10** and **8-bit H.264**, paired with a ground-up Switch controls and frame-pacing overhaul.
+
+> **Breaking Wire-Format Upgrade:** Update **both** `host-sunshine/shaders/` and `Artemis-444.nro` together when upgrading from `v1.1.x` or `v1.0.0`.
+
+### 1. Video Pipeline (`Tri2Y + S-Chroma` & Zero-Shimmer RCAS)
+- **Windows Sunshine Host (`host-sunshine/shaders/`):**
+  - **`convert_yuv420_planar_y_ps.hlsl`**: Replaced 6-plane `SqrtRGB Tri4Y/3C` with **4-plane `sRGB → BT.709 YCbCr` (`Tri2Y + S-Chroma`)**:
+    - Top-Left (`0..1279, 0..719`): 32-bit Linear-Light `12×12` Lanczos-3 sRGB **`Y`** (`0.2126 R + 0.7152 G + 0.0722 B`)
+    - Top-Right (`1280..2559, 0..719`): **`S-Chroma(Cb01)`** (`p = 0.65, e = 0.02`, zero folds, zero branch flips, ~2.7× boost in dark/low-saturation chroma)
+    - Bottom-Left (`0..1279, 720..1439`): **`S-Chroma(Cr01)`** (`p = 0.65, e = 0.02`)
+    - Bottom-Right (`1280..2559, 720..1439`): **`Tri(2 · Y)`** (9-bit effective luma in 8-bit H.264 / 11-bit in 10-bit HEVC) + `32×32` bottom-right `X` auto-detect marker
+    - Cuts luma branch flips from `34,323` (`v1.1.1`) down to **`6`** across `553M` pixels (`20 cm` 5-scene `ColorVideoVDP` mean `9.9353 → 9.9769` on HEVC 10-bit and `9.9802` on H.264).
+  - **`convert_yuv420_packed_uv_type0_ps.hlsl`**: Outputs exact flat neutral `U/V = 0.5` with **zero texture fetches** on `1:1 2560×1440` streams so NVENC devotes the full CBR budget to the four full-resolution `Y`-plane quadrants.
+- **Nintendo Switch Deko3D Shaders & Renderer (`app/src/streaming/video/deko3d/`):**
+  - **`texture_fsh.glsl` → `resources/shaders/texture_fsh.dksh`**: Rewrote Mode `10.0` unpacker for `sRGB → BT.709 Tri2Y + S-Chroma` (compatible with both 10-bit `P010` HEVC and 8-bit `NV12` H.264, zero `plane1` reads).
+  - **`rcas_fsh.glsl` → `resources/shaders/rcas_fsh.dksh` & `DKVideoRendererLegacy.inc`**: Bit 31 of `postConstants.control[3]` now selects **zero-shimmer static spatial IGN dithering (`gl_FragCoord.xy`)** whenever RCAS runs on `4:4:4`, 10-bit, or deband paths with explicit dithering off, eliminating 60 Hz still-frame shimmer on RCAS.
+  - Removed redundant fullscreen `clearColor` commands on active video frames.
+- **Bitrate Cap (`BitrateSteps.cpp`):**
+  - Raised Switch stream bitrate slider cap to `300 Mbps` for high-bitrate testing (recommended sweet spot remains `175–180 Mbps` on 5 GHz 80 MHz Switch Wi-Fi).
+
+### 2. Switch Handheld Gyro, Accelerometer & Joy-Con Stick Anti-Deadzone
+- **Accelerometer Gravity Scale Fix (`InputManager.cpp`, `InputManagerLegacy.inc`):**
+  - Multiplied libnx `sixaxis.acceleration` (reported in `g`) by `9.80665f` (`m/s²`), matching `SDL_STANDARD_GRAVITY` and Sunshine's virtual DS4 `ds4_update_motion` (fixes `0.10g → 1.00g` gravity vector).
+- **Handheld Official Joy-Con SixAxis & 100 Hz IMU Polling (`InputManager.cpp`, `InputManagerLegacy.inc`, `patches/borealis-handheld-motion-source.patch`):**
+  - Fixed attached official handheld Joy-Con SixAxis (`HidNpadStyleTag_NpadHandheld`) being misclassified as console motion and dropped.
+  - Added **100 Hz box-averaged 200 Hz IMU polling** inside `fastPollLoop()` (suppressing duplicate 60 Hz Borealis callbacks while active, filtering disconnected/placeholder samples so zero bogus `(0,0,0)` reliable stop packets are emitted).
+  - Preferred Right Joy-Con (`handle[3]`) over Left (`handle[2]`) in detached `NpadJoyDual` mode.
+- **Joy-Con Stick Radial Anti-Deadzone (`StickDeadzone.hpp`, `Settings.hpp/.cpp`, `settings_tab.hpp/.cpp`, `settings.xml`, `en-US/fr main.json`, `InputManager.cpp`, `InputManagerLegacy.inc`):**
+  - Added `applyStickResponse(x, y, deadzone, antiDeadzone)` remapping non-zero stick deflection from `(0, 1]` to `[antiDeadzone, 1]` while preserving exact angle and exact `0` at rest (`< 0.002` snap-to-zero).
+  - Defaults to **`14%`** on Switch (`0%` on other platforms) to cancel Horizon OS's built-in ~15% Joy-Con deadzone stacking with PC game deadzones; configurable **`0–45%` per stick** under **Settings → Dead zones**.
+  - Fixed `int(f * 100)` save truncation bug using `std::lround`.
+
+### 3. Zero-Hitch Switch Frame Pacing & Toggleable `pacing.csv` Telemetry
+- **VSync-Anchored JIT Wait & Carryover-Snap Removal (`AVFrameHolder.cpp`, `DKVideoRendererLegacy.inc`):**
+  - Removed the `lateLatch` carryover-snap drop loop that caused periodic frame drops near VSync boundaries.
+  - Replaced it with a **VSync-anchored empty-queue JIT wait** capped at `10.5 ms` using real full-frame GPU `p95` headroom (`framePeriodMs - elapsedMs - (gpuMs + 3.0f)`).
+  - Made GPU `passTimes` timestamp queries always-on and bracketed across **both** `Tri2Y` and `RCAS` passes so JIT wait math and the Latency HUD reflect true full-frame GPU time (`~2.8 ms` with RCAS, `~1.8 ms` without).
+- **Queue Sizing, Render Priority & Retuned NVDEC DFS (`Settings.hpp`, `SwitchStreamProfile.cpp`, `FFmpegVideoDecoder.cpp`, `HandheldFilter.hpp`, `streaming_view.cpp`):**
+  - Wired `frames_queue_size` into the Switch video queue with a new Switch default of **`2`** (smooths minor Wi-Fi/decode burst jitter without piling up frames).
+  - Elevated the Core 0 render thread to priority **`0x28`** (above `AudioRecv`) during active streams and cleanly restored `0x3B` on teardown.
+  - Retuned `NvdecDfs` to floor at **`537.6 MHz`** (`652.8 MHz` start, `716.8 MHz` cool cap, `844.8 MHz` emergency ceiling on `> 9.5 ms` avg or `> 13 ms` spike) with **1-tick step-up** (`> 6.5 ms` avg or `> 9.5 ms` spike) to eliminate mid-stream clock-ramp hitches.
+- **Toggleable `pacing.csv` Metrics (`ingame_overlay_view.hpp/.cpp`, `options_tab.xml`, `Settings.hpp/.cpp`):**
+  - Added **Options → `Pacing metrics log (pacing.csv)`** toggle (default **`OFF`**) writing per-second `dt`, decode, GPU, queue, drop, hitch, and skip telemetry only when explicitly enabled.
+
+---
+
 ## v1.1.1 — Live Switch Hardware Validation Fixes (`+5.2 dB` Temporal Stability & Exact `12×12` `uv_ps`)
 
 Targeted follow-up from live uncompressed Switch swapchain readback (`dkCmdBufCopyImageToBuffer`) and 120-frame temporal stability auditing:

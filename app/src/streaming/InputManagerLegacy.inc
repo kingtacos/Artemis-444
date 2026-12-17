@@ -77,6 +77,13 @@ MoonlightInputManager::MoonlightInputManager() {
         ->getControllerSensorStateChanged()
         ->subscribe([this](brls::SensorEvent event) {
             if (!inputEnabled) return;
+#if defined(__SWITCH__) && defined(BOREALIS_USE_DEKO3D)
+            // When fastPollLoop() is active, it owns 100 Hz box-averaged 200 Hz
+            // SixAxis polling so Borealis's 60 Hz callback does not double-send.
+            if (handheld::fastInput &&
+                m_fastPollActive.load(std::memory_order_acquire))
+                return;
+#endif
             
             switch (event.type) {
                 case brls::SensorEventType::ACCEL:
@@ -402,30 +409,23 @@ GamepadState MoonlightInputManager::getControllerState(int controllerNum,
     float lzAxis = controller.axes[LEFT_Z] > 0 ? controller.axes[LEFT_Z] : (controller.buttons[brls::BUTTON_LT] ? 1.f : 0.f);
     float rzAxis = controller.axes[RIGHT_Z] > 0 ? controller.axes[RIGHT_Z] : (controller.buttons[brls::BUTTON_RT] ? 1.f : 0.f);
 
-    // Truncate dead zones
+    // Apply inner deadzone + radial anti-deadzone
     float leftStickDeadzone = Settings::instance().get_deadzone_stick_left();
     float rightStickDeadzone = Settings::instance().get_deadzone_stick_right();
+    float leftStickAntiDeadzone = Settings::instance().get_anti_deadzone_stick_left();
+    float rightStickAntiDeadzone = Settings::instance().get_anti_deadzone_stick_right();
 
-    float leftXAxis = controller.axes[brls::LEFT_X];
-    float leftYAxis = controller.axes[brls::LEFT_Y];
-    float rightXAxis = controller.axes[brls::RIGHT_X];
-    float rightYAxis = controller.axes[brls::RIGHT_Y];
+    const auto leftScaled = artemis::input::applyStickResponse(
+        controller.axes[brls::LEFT_X], controller.axes[brls::LEFT_Y],
+        leftStickDeadzone, leftStickAntiDeadzone);
+    const auto rightScaled = artemis::input::applyStickResponse(
+        controller.axes[brls::RIGHT_X], controller.axes[brls::RIGHT_Y],
+        rightStickDeadzone, rightStickAntiDeadzone);
 
-    if (leftStickDeadzone > 0) {
-        float magnitude = fsqrt_(leftXAxis * leftXAxis + leftYAxis * leftYAxis);
-        const auto scaled = artemis::input::applyRadialDeadzone(
-            leftXAxis, leftYAxis, magnitude, leftStickDeadzone);
-        leftXAxis = scaled.x;
-        leftYAxis = scaled.y;
-    }
-
-    if (rightStickDeadzone > 0) {
-        float magnitude = fsqrt_(rightXAxis * rightXAxis + rightYAxis * rightYAxis);
-        const auto scaled = artemis::input::applyRadialDeadzone(
-            rightXAxis, rightYAxis, magnitude, rightStickDeadzone);
-        rightXAxis = scaled.x;
-        rightYAxis = scaled.y;
-    }
+    float leftXAxis = leftScaled.x;
+    float leftYAxis = leftScaled.y;
+    float rightXAxis = rightScaled.x;
+    float rightYAxis = rightScaled.y;
 
     GamepadState gamepadState{
         .buttonFlags = 0,
