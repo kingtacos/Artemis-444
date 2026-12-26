@@ -569,7 +569,10 @@ class Settings : public Singleton<Settings> {
         return m_debug_stats_corner;
     }
 
-    void set_rumble_force(float rumble_force) { m_rumble_force = int(rumble_force * 100); }
+    void set_rumble_force(float rumble_force) {
+        m_rumble_force = std::clamp(
+            static_cast<int>(std::lround(rumble_force * 100.0f)), 0, 100);
+    }
     [[nodiscard]] float get_rumble_force() const { return float(m_rumble_force) / 100.f; }
 
     void set_mouse_speed_multiplier(int mouse_speed_multiplier) { m_mouse_speed_multiplier = mouse_speed_multiplier; }

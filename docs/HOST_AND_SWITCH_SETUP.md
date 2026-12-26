@@ -94,7 +94,7 @@ Copy the folders under `switch-extras/atmosphere/exefs_patches/` to `/atmosphere
 1. **`bsd_lowlatency/82E8F5E56B40BA17D4373EAEA0A85303126661A2.ips`** (`SHA-256: 73e51a05e55c08efc959c34fdf045f5fa056ed9e26c34bb66db00ff92b045759`)
    - Raises FreeBSD `net.isr.defaultqlimit` from `256 → 1024` (prevents UDP drop storms above ~35–40 Mbps).
    - Adds a packed-batch UDP `recv` IPC fast path automatically detected by Artemis-444.
-2. **`wlan_lowlatency/CB93DC8123432C1C14269C6817B2F29CE4008525.ips`** (`SHA-256: 3e25dcc26d8472dbdbeb490c008eba87a8f716308c3604d6cca7d64fb5e4b9f8`)
+2. **`wlan_lowlatency/CB93DC8123432C1C14269C6817B2F29CE4008525.ips`** (`SHA-256: 749187980c8ee107f1d5ec79b88b60db62de6fbab010e176b29d4317f1df94f2`)
    - Forces `WLC_SET_PM = 0` while awake, eliminating 10–100 ms Wi-Fi power-save beacon jitter spikes.
 
 To revert, simply delete those two folders under `/atmosphere/exefs_patches/` and reboot.

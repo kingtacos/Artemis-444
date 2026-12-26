@@ -144,6 +144,8 @@ private:
     size_t maxPushBurstStat        = 0;
     size_t localClockPacedFrameStat = 0;
     size_t playoutResyncStat       = 0;
+    size_t switchBacklogScore      = 0;
+    size_t switchPhaseSnapStreak   = 0;
 };
 
 class AVFrameHolder : public Singleton<AVFrameHolder> {

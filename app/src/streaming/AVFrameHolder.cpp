@@ -139,6 +139,8 @@ void AVFrameQueue::configure(size_t queueLimit, int configuredStreamFps,
     frameCredit              = 0.0;
     startupBuffering         = true;
     playoutResyncNeeded      = true;
+    switchBacklogScore       = 0;
+    switchPhaseSnapStreak    = 0;
 
     resetLLFilterLocked();
 }
@@ -149,6 +151,8 @@ void AVFrameQueue::setLowLatencyPacing(bool lowLatencyEnabled,
     const size_t configuredDepth = std::max<size_t>(queueLimit, 1);
     limit      = capacityFor(configuredDepth);
     lowLatency = lowLatencyEnabled;
+    switchBacklogScore = 0;
+    switchPhaseSnapStreak = 0;
     if (lowLatency) {
         targetBufferedFrames = configuredDepth > 1
             ? std::min<size_t>(configuredDepth - 1, 1) : 0;
@@ -299,13 +303,90 @@ AVFrame* AVFrameQueue::pop(bool* consumed) {
             recycleFrame(freeQueue, dropped);
             framesDroppedStat++;
             pacingSkipStat++;
+            switchBacklogScore = 0;
         }
 
         const auto selectedNow = std::chrono::steady_clock::now();
+        // Sustained-backlog drain: keep the 2-frame cushion for transient Wi-Fi
+        // jitter bursts, but if the queue stays persistently 1+ frame behind
+        // (~0.5 s leaky bucket), drop 1 stale frame so latency snaps back to
+        // near-zero queue wait and Late-Latch JIT can re-engage.
+        if (configuredDepth >= 2) {
+            const float frontAgeMs = static_cast<float>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    selectedNow - queue.front().decodeDone).count()) / 1000.0f;
+            if (queue.size() >= 2) {
+                switchBacklogScore += (frontAgeMs >= 12.0f) ? 2 : 1;
+                if (switchBacklogScore >= 30) {
+                    AVFrame* dropped = queue.front().frame;
+                    queue.pop_front();
+                    recycleFrame(freeQueue, dropped);
+                    framesDroppedStat++;
+                    pacingSkipStat++;
+                    switchBacklogScore = 0;
+                }
+            } else if (frontAgeMs < 10.0f && switchBacklogScore > 0) {
+                switchBacklogScore--;
+            }
+        } else {
+            switchBacklogScore = 0;
+        }
+
+        // Hysteresis Phase-Lock Snap: when queue.size() == 1 sits persistently
+        // stale (frame arrived long before VSync so the NEXT fresh frame is
+        // predicted to arrive well inside our Late-Latch budget with >= 2.5 ms
+        // jitter margin), wait safely for the fresh frame without dropping the
+        // old one first. If it arrives in time, skip 1 stale frame and snap
+        // cleanly into q_ms = 0 Late-Latch lock (-16.67 ms display latency).
+        // If it times out, render the old frame cleanly (zero repeats/hitches).
+        if (!handheld::disableVsync && handheld::lateLatch && queue.size() == 1) {
+            const float framePeriodMs =
+                (streamFps > 0) ? (1000.0f / static_cast<float>(streamFps))
+                                : 16.6667f;
+            const float gpuMs = handheld::timing.count
+                ? handheld::timing.p95 : 4.5f;
+            const float elapsedMs = handheld::pacing.alreadyElapsedMs(selectedNow);
+            const float budgetMs =
+                std::clamp(framePeriodMs - elapsedMs - (gpuMs + 3.0f), 0.0f, 10.5f);
+            const float frontAgeMs = static_cast<float>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    selectedNow - queue.front().decodeDone).count()) / 1000.0f;
+            const float predictedWaitMs = framePeriodMs - frontAgeMs;
+            constexpr float kHysteresisMarginMs = 2.5f;
+
+            if (frontAgeMs >= 6.0f &&
+                predictedWaitMs >= 0.0f &&
+                predictedWaitMs + kHysteresisMarginMs <= budgetMs) {
+                switchPhaseSnapStreak++;
+                if (switchPhaseSnapStreak >= 30) {
+                    switchPhaseSnapStreak = 0;
+                    handheld::pacing.llWaits.fetch_add(1, std::memory_order_relaxed);
+                    m_frameReadyCv.wait_for(
+                        lock,
+                        std::chrono::microseconds(
+                            static_cast<int64_t>(budgetMs * 1000.0f)),
+                        [this] { return queue.size() >= 2; });
+                    if (queue.size() >= 2) {
+                        AVFrame* dropped = queue.front().frame;
+                        queue.pop_front();
+                        recycleFrame(freeQueue, dropped);
+                        framesDroppedStat++;
+                        pacingSkipStat++;
+                        switchBacklogScore = 0;
+                    }
+                }
+            } else {
+                switchPhaseSnapStreak = 0;
+            }
+        } else {
+            switchPhaseSnapStreak = 0;
+        }
+
+        const auto popNow = std::chrono::steady_clock::now();
         TimedFrame selected = queue.front();
         queue.pop_front();
         artemis::streaming::FramePipelineTelemetry::instance().noteFrameSelected(
-            selected.networkComplete, selected.decodeDone, selectedNow);
+            selected.networkComplete, selected.decodeDone, popNow);
         recycleFrame(freeQueue, bufferFrame);
         bufferFrame = selected.frame;
         localClockPacedFrameStat++;
@@ -611,6 +692,8 @@ void AVFrameQueue::cleanup() {
     frameCredit              = 0.0;
     startupBuffering         = true;
     playoutResyncNeeded      = true;
+    switchBacklogScore       = 0;
+    switchPhaseSnapStreak    = 0;
 
     resetLLFilterLocked();
     ll_renderP95Ms = 0.0;

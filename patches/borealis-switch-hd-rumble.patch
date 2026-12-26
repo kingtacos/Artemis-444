@@ -1,0 +1,247 @@
+diff --git a/library/include/borealis/platforms/switch/switch_input.hpp b/library/include/borealis/platforms/switch/switch_input.hpp
+index 6b08579..c748624 100644
+--- a/library/include/borealis/platforms/switch/switch_input.hpp
++++ b/library/include/borealis/platforms/switch/switch_input.hpp
+@@ -20,6 +20,8 @@
+ #include <switch.h>
+ #include <unordered_map>
+ 
++#include <atomic>
++#include <mutex>
+ #include <stop_token>
+ #include <thread>
+ #include <borealis/core/input.hpp>
+@@ -103,6 +105,9 @@ class SwitchInputManager : public InputManager
+     HidVibrationDeviceHandle m_vibration_device_handles[GAMEPADS_MAX][2];
+     HidVibrationValue m_vibration_values[GAMEPADS_MAX][2];
+     u32 padsStyleSet[GAMEPADS_MAX];
++    s32 m_vibration_device_counts[GAMEPADS_MAX] = {};
++    std::atomic<bool> m_handheld_active{false};
++    std::mutex m_vibration_mutex;
+     bool pointerLocked = false;
+     HidMouseState currentMouseState;
+     HidSixAxisSensorHandle m_six_axis_sensor_handle[4]; // All for player 1, player 2 not supported
+@@ -119,9 +124,9 @@ class SwitchInputManager : public InputManager
+     void hidInitializeKeyboardMap();
+     void updateControllerStateInner(ControllerState* state, PadState* pad);
+     void sendRumbleInternal(HidVibrationDeviceHandle vibration_device[2], HidVibrationValue vibration_values[2],
+-        unsigned short lowFreqMotor, unsigned short highFreqMotor);
++        s32 count, unsigned short lowFreqMotor, unsigned short highFreqMotor);
+     void sendRumbleInternal(HidVibrationDeviceHandle vibration_device[2], HidVibrationValue vibration_values[2],
+-        unsigned short lowFreqMotor, unsigned short highFreqMotor, unsigned short leftTriggerFreqMotor, unsigned short rightTriggerFreqMotor);
++        s32 count, unsigned short lowFreqMotor, unsigned short highFreqMotor, unsigned short leftTriggerFreqMotor, unsigned short rightTriggerFreqMotor);
+     void sendRumble(unsigned short controller, unsigned short lowFreqMotor, unsigned short highFreqMotor, 
+         unsigned short leftTriggerFreqMotor, unsigned short rightTriggerFreqMotor);
+ 
+diff --git a/library/lib/platforms/switch/switch_input.cpp b/library/lib/platforms/switch/switch_input.cpp
+index ad035aa..bedd20f 100644
+--- a/library/lib/platforms/switch/switch_input.cpp
++++ b/library/lib/platforms/switch/switch_input.cpp
+@@ -14,6 +14,7 @@
+     limitations under the License.
+ */
+ 
++#include <algorithm>
+ #include <chrono>
+ #include <borealis/core/thread.hpp>
+ #include <borealis/core/application.hpp>
+@@ -115,6 +116,7 @@ SwitchInputManager::SwitchInputManager()
+     padInitialize(&this->padStateHandheld, HidNpadIdType_Handheld);
+     hidInitializeVibrationDevices(m_vibration_device_handheld, 2, HidNpadIdType_Handheld, HidNpadStyleTag_NpadHandheld);
+     padUpdate(&this->padStateHandheld);
++    m_handheld_active.store(this->padStateHandheld.active_handheld, std::memory_order_release);
+ 
+     for (int i = 0; i < GAMEPADS_MAX; i++)
+     {
+@@ -158,16 +160,56 @@ SwitchInputManager::~SwitchInputManager()
+     hidStopSixAxisSensor(this->m_six_axis_sensor_handle[2]);
+     hidStopSixAxisSensor(this->m_six_axis_sensor_handle[3]);
+ 
++    std::lock_guard<std::mutex> lock(m_vibration_mutex);
++    sendRumbleInternal(m_vibration_device_handheld, m_vibration_values_handheld, 2, 0, 0, 0, 0);
++    for (int i = 0; i < GAMEPADS_MAX; i++)
++    {
++        const s32 count = m_vibration_device_counts[i] > 0 ? m_vibration_device_counts[i] : 2;
++        sendRumbleInternal(m_vibration_device_handles[i], m_vibration_values[i], count, 0, 0, 0, 0);
++    }
+ }
+ 
+ void SwitchInputManager::clearVibration(int controller)
+ {
++    if (controller < 0 || controller >= GAMEPADS_MAX)
++        return;
++
+     Logger::debug("Vibration clear #{}", controller);
+-    // Motor args are amplitudes (0 = off). Passing 160/320 here used to turn
+-    // rumble ON during init and Joy-Con style changes (e.g. leaving menus).
+-    hidInitializeVibrationDevices(m_vibration_device_handles[controller], 2, (HidNpadIdType)controller, HidNpadStyleTag_NpadJoyDual);
+-    sendRumbleInternal(m_vibration_device_handles[controller], m_vibration_values[controller], 0, 0, 0, 0);
+-    sendRumbleInternal(m_vibration_device_handheld, m_vibration_values_handheld, 0, 0, 0, 0);
++    std::lock_guard<std::mutex> lock(m_vibration_mutex);
++
++    HidNpadStyleTag style = HidNpadStyleTag_NpadJoyDual;
++    s32 count = 2;
++    const u32 styleSet = padsStyleSet[controller];
++    if (styleSet & HidNpadStyleTag_NpadFullKey)
++    {
++        style = HidNpadStyleTag_NpadFullKey;
++        count = 2;
++    }
++    else if (styleSet & HidNpadStyleTag_NpadJoyDual)
++    {
++        style = HidNpadStyleTag_NpadJoyDual;
++        count = 2;
++    }
++    else if (styleSet & HidNpadStyleTag_NpadJoyLeft)
++    {
++        style = HidNpadStyleTag_NpadJoyLeft;
++        count = 1;
++    }
++    else if (styleSet & HidNpadStyleTag_NpadJoyRight)
++    {
++        style = HidNpadStyleTag_NpadJoyRight;
++        count = 1;
++    }
++
++    if (R_FAILED(hidInitializeVibrationDevices(m_vibration_device_handles[controller], count, (HidNpadIdType)controller, style)) && count == 2)
++    {
++        count = 1;
++        hidInitializeVibrationDevices(m_vibration_device_handles[controller], count, (HidNpadIdType)controller, style);
++    }
++    m_vibration_device_counts[controller] = count;
++
++    sendRumbleInternal(m_vibration_device_handles[controller], m_vibration_values[controller], count, 0, 0, 0, 0);
++    sendRumbleInternal(m_vibration_device_handheld, m_vibration_values_handheld, 2, 0, 0, 0, 0);
+ }
+ 
+ void SwitchInputManager::updateUnifiedControllerState(ControllerState* state)
+@@ -217,6 +259,7 @@ void SwitchInputManager::updateUnifiedControllerState(ControllerState* state)
+ short SwitchInputManager::getControllersConnectedCount()
+ {
+     padUpdate(&this->padStateHandheld);
++    m_handheld_active.store(this->padStateHandheld.active_handheld, std::memory_order_release);
+     int extra       = padStateHandheld.active_handheld ? 1 : 0;
+     int controllers = extra;
+     for (int i = 0; i < GAMEPADS_MAX - extra; i++)
+@@ -232,6 +275,7 @@ short SwitchInputManager::getControllersConnectedCount()
+ void SwitchInputManager::updateControllerState(ControllerState* state, int controller)
+ {
+     padUpdate(&this->padStateHandheld);
++    m_handheld_active.store(this->padStateHandheld.active_handheld, std::memory_order_release);
+     if (controller == 0 && padStateHandheld.active_handheld)
+     {
+         updateControllerStateInner(state, &padStateHandheld);
+@@ -327,62 +371,76 @@ void SwitchInputManager::updateTouchStates(std::vector<RawTouchState>* states)
+     }
+ }
+ 
+-void SwitchInputManager::sendRumbleInternal(HidVibrationDeviceHandle vibration_device[2], HidVibrationValue vibration_values[2], unsigned short lowFreqMotor, unsigned short highFreqMotor)
++void SwitchInputManager::sendRumbleInternal(HidVibrationDeviceHandle vibration_device[2], HidVibrationValue vibration_values[2], s32 count, unsigned short lowFreqMotor, unsigned short highFreqMotor)
+ {
+-     vibration_values[0].amp_low = 
+-    vibration_values[0].amp_high = lowFreqMotor == 0 ? 0.0f : 320.0f;
+-    vibration_values[1].amp_low = 
+-    vibration_values[1].amp_high = highFreqMotor == 0 ? 0.0f : 320.0f;
+-
+-    vibration_values[0].freq_low = 
+-    vibration_values[0].freq_high = lowFreqMotor == 0 ? 160.0f : (float) lowFreqMotor / 204;
+-
+-    vibration_values[1].freq_low = highFreqMotor == 0 ? 160.0f : (float) highFreqMotor / 204;
+-    vibration_values[1].freq_high = highFreqMotor == 0 ? 160.0f : (float) highFreqMotor / 204;
+-
+-    hidSendVibrationValues(vibration_device, vibration_values, 2);
++    sendRumbleInternal(vibration_device, vibration_values, count, lowFreqMotor, highFreqMotor, 0, 0);
+ }
+ 
+-void SwitchInputManager::sendRumbleInternal(HidVibrationDeviceHandle vibration_device[2], HidVibrationValue vibration_values[2], unsigned short lowFreqMotor, unsigned short highFreqMotor, unsigned short leftTriggerFreqMotor, unsigned short rightTriggerFreqMotor)
++void SwitchInputManager::sendRumbleInternal(HidVibrationDeviceHandle vibration_device[2], HidVibrationValue vibration_values[2], s32 count, unsigned short lowFreqMotor, unsigned short highFreqMotor, unsigned short leftTriggerFreqMotor, unsigned short rightTriggerFreqMotor)
+ {
+-    vibration_values[0].amp_low = lowFreqMotor == 0 ? 0.0f : 320.0f;
+-    vibration_values[0].amp_high = leftTriggerFreqMotor == 0 ? 0.0f : 320.0f;
+-    vibration_values[1].amp_low = highFreqMotor == 0 ? 0.0f : 320.0f;
+-    vibration_values[1].amp_high = rightTriggerFreqMotor == 0 ? 0.0f : 320.0f;
++    if (count <= 0)
++        return;
++
++    // Switch HD Rumble LRAs take normalized [0.0, 1.0] amplitudes at their
++    // nominal resonant frequencies (160 Hz low band, 320 Hz high band).
++    // Drive both LRAs with gentle L/R stereo weighting so heavy bass and
++    // light high-frequency cues feel balanced instead of one-handed.
++    constexpr float kLowFreqHz = 160.0f;
++    constexpr float kHighFreqHz = 320.0f;
++    constexpr float kCrossBlend = 0.85f;
+ 
+-    vibration_values[0].freq_low = lowFreqMotor == 0 ? 160.0f : (float) lowFreqMotor / 204;
+-    vibration_values[1].freq_low = highFreqMotor == 0 ? 160.0f : (float) highFreqMotor / 204;
++    const float low = std::clamp(static_cast<float>(lowFreqMotor) / 65535.0f, 0.0f, 1.0f);
++    const float high = std::clamp(static_cast<float>(highFreqMotor) / 65535.0f, 0.0f, 1.0f);
++    const float lt = std::clamp(static_cast<float>(leftTriggerFreqMotor) / 65535.0f, 0.0f, 1.0f);
++    const float rt = std::clamp(static_cast<float>(rightTriggerFreqMotor) / 65535.0f, 0.0f, 1.0f);
+ 
+-    vibration_values[0].freq_high = leftTriggerFreqMotor == 0 ? 320.0f : (float) leftTriggerFreqMotor / 204;
+-    vibration_values[1].freq_high = rightTriggerFreqMotor == 0 ? 320.0f : (float) rightTriggerFreqMotor / 204;
++    if (count == 1)
++    {
++        vibration_values[0].amp_low = low;
++        vibration_values[0].freq_low = kLowFreqHz;
++        vibration_values[0].amp_high = std::max(high, std::max(lt, rt));
++        vibration_values[0].freq_high = kHighFreqHz;
++    }
++    else
++    {
++        vibration_values[0].amp_low = low;
++        vibration_values[0].freq_low = kLowFreqHz;
++        vibration_values[0].amp_high = std::max(high * kCrossBlend, lt);
++        vibration_values[0].freq_high = kHighFreqHz;
++
++        vibration_values[1].amp_low = low * kCrossBlend;
++        vibration_values[1].freq_low = kLowFreqHz;
++        vibration_values[1].amp_high = std::max(high, rt);
++        vibration_values[1].freq_high = kHighFreqHz;
++    }
+ 
+-    hidSendVibrationValues(vibration_device, vibration_values, 2);
++    hidSendVibrationValues(vibration_device, vibration_values, count);
+ }
+ 
+ void SwitchInputManager::sendRumble(unsigned short controller, unsigned short lowFreqMotor, unsigned short highFreqMotor)
+ {
+-    padUpdate(&this->padStateHandheld);
+-    if (controller == 0 && padStateHandheld.active_handheld)
+-    {
+-        sendRumbleInternal(m_vibration_device_handheld, m_vibration_values_handheld, lowFreqMotor, highFreqMotor);
+-        return;
+-    }
+-
+-    int localController = padStateHandheld.active_handheld ? controller - 1 : controller;
+-    sendRumbleInternal(m_vibration_device_handles[localController], m_vibration_values[localController], lowFreqMotor, highFreqMotor);
++    sendRumble(controller, lowFreqMotor, highFreqMotor, 0, 0);
+ }
+ 
+ void SwitchInputManager::sendRumble(unsigned short controller, unsigned short lowFreqMotor, unsigned short highFreqMotor, unsigned short leftTriggerFreqMotor, unsigned short rightTriggerFreqMotor)
+ {
+-    padUpdate(&this->padStateHandheld);
+-    if (controller == 0 && padStateHandheld.active_handheld)
++    // sendRumble() is invoked from the moonlight ControlStream network thread;
++    // never call padUpdate() here (it mutates main-thread pad state).
++    const bool handheldActive = m_handheld_active.load(std::memory_order_acquire);
++    std::lock_guard<std::mutex> lock(m_vibration_mutex);
++
++    if (controller == 0 && handheldActive)
+     {
+-        sendRumbleInternal(m_vibration_device_handheld, m_vibration_values_handheld, lowFreqMotor, highFreqMotor, leftTriggerFreqMotor, rightTriggerFreqMotor);
++        sendRumbleInternal(m_vibration_device_handheld, m_vibration_values_handheld, 2, lowFreqMotor, highFreqMotor, leftTriggerFreqMotor, rightTriggerFreqMotor);
+         return;
+     }
+ 
+-    int localController = padStateHandheld.active_handheld ? controller - 1 : controller;
+-    sendRumbleInternal(m_vibration_device_handles[localController], m_vibration_values[localController], lowFreqMotor, highFreqMotor, leftTriggerFreqMotor, rightTriggerFreqMotor);
++    const int localController = handheldActive ? static_cast<int>(controller) - 1 : static_cast<int>(controller);
++    if (localController < 0 || localController >= GAMEPADS_MAX)
++        return;
++
++    const s32 count = m_vibration_device_counts[localController] > 0 ? m_vibration_device_counts[localController] : 2;
++    sendRumbleInternal(m_vibration_device_handles[localController], m_vibration_values[localController], count, lowFreqMotor, highFreqMotor, leftTriggerFreqMotor, rightTriggerFreqMotor);
+ }
+ 
+ void SwitchInputManager::updateMouseStates(RawMouseState* state)

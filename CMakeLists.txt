@@ -7,6 +7,7 @@ set(ARTEMIS_BOREALIS_PATCHES
     ${CMAKE_CURRENT_SOURCE_DIR}/patches/borealis-handheld-motion-source.patch
     ${CMAKE_CURRENT_SOURCE_DIR}/patches/borealis-split-swap-ab-xy.patch
     ${CMAKE_CURRENT_SOURCE_DIR}/patches/borealis-clear-vibration-zero.patch
+    ${CMAKE_CURRENT_SOURCE_DIR}/patches/borealis-switch-hd-rumble.patch
     ${CMAKE_CURRENT_SOURCE_DIR}/patches/borealis-docked-native-1080.patch
     ${CMAKE_CURRENT_SOURCE_DIR}/patches/borealis-bsd-session-pool.patch
     ${CMAKE_CURRENT_SOURCE_DIR}/patches/borealis-double-buffer.patch)

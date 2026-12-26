@@ -488,37 +488,49 @@ struct PacingTracker {
 inline PacingTracker pacing;
 
 struct PacingCsvLogger {
+    static constexpr uint16_t kUdpPort = 48099;
     std::mutex mtx;
     FILE* fp = nullptr;
+    int udpSock = -1;
+    sockaddr_in udpAddr{};
+    bool udpReady = false;
     unsigned rowsSinceFlush = 0;
 
-    void start(const std::string& dir) {
+    void start(const std::string& dir, const std::string& hostIp = {}) {
         std::lock_guard<std::mutex> lk(mtx);
         stopLocked();
-        if (dir.empty()) return;
-        const std::string cur = dir + "/pacing.csv";
-        const std::string prev = dir + "/pacing.prev.csv";
-        ::remove(prev.c_str());
-        ::rename(cur.c_str(), prev.c_str());
-        fp = ::fopen(cur.c_str(), "w");
-        if (fp) {
-            static constexpr const char* kHdr =
-                "t_s,ren_fps,dt_p50,dt_p95,dt_p99,dt_max,hitch22,hitch_tot,"
-                "rep_s,skip_s,ll_wait,ll_miss,gpu_avg,gpu_p95,"
-                "dec_avg,dec_p95,dec_max,nvdec_mhz,q_ms,client_ms,q_size,net_drops,mbps\n";
-            std::fwrite(kHdr, 1, std::strlen(kHdr), fp);
-            std::fflush(fp);
+        if (!dir.empty()) {
+            const std::string cur = dir + "/pacing.csv";
+            const std::string prev = dir + "/pacing.prev.csv";
+            ::remove(prev.c_str());
+            ::rename(cur.c_str(), prev.c_str());
+            fp = ::fopen(cur.c_str(), "w");
         }
+        if (!hostIp.empty()) {
+            udpSock = ::socket(AF_INET, SOCK_DGRAM, 0);
+            if (udpSock >= 0) {
+                std::memset(&udpAddr, 0, sizeof(udpAddr));
+                udpAddr.sin_family = AF_INET;
+                udpAddr.sin_port = htons(kUdpPort);
+                udpReady = (::inet_pton(AF_INET, hostIp.c_str(), &udpAddr.sin_addr) == 1);
+                if (!udpReady) {
+                    ::close(udpSock);
+                    udpSock = -1;
+                }
+            }
+        }
+        static constexpr const char* kHdr =
+            "t_s,ren_fps,dt_p50,dt_p95,dt_p99,dt_max,hitch22,hitch_tot,"
+            "rep_s,skip_s,ll_wait,ll_miss,gpu_avg,gpu_p95,"
+            "dec_avg,dec_p95,dec_max,nvdec_mhz,q_ms,client_ms,q_size,net_drops,mbps,"
+            "net_ms,decq_ms,rtt_ms\n";
+        emitLocked(kHdr, std::strlen(kHdr), true);
         rowsSinceFlush = 0;
     }
 
     void logRow(const std::string& row) {
         std::lock_guard<std::mutex> lk(mtx);
-        if (!fp) return;
-        std::fwrite(row.c_str(), 1, row.size(), fp);
-        if ((++rowsSinceFlush % 2) == 0) {
-            std::fflush(fp);
-        }
+        emitLocked(row.c_str(), row.size(), (++rowsSinceFlush % 2) == 0);
     }
 
     void stop() {
@@ -527,12 +539,28 @@ struct PacingCsvLogger {
     }
 
   private:
+    void emitLocked(const char* buf, size_t len, bool flushFile) {
+        if (fp) {
+            std::fwrite(buf, 1, len, fp);
+            if (flushFile) std::fflush(fp);
+        }
+        if (udpReady && udpSock >= 0) {
+            ::sendto(udpSock, buf, len, MSG_DONTWAIT,
+                     reinterpret_cast<const sockaddr*>(&udpAddr), sizeof(udpAddr));
+        }
+    }
+
     void stopLocked() {
         if (fp) {
             std::fflush(fp);
             ::fclose(fp);
             fp = nullptr;
         }
+        if (udpSock >= 0) {
+            ::close(udpSock);
+            udpSock = -1;
+        }
+        udpReady = false;
     }
 };
 inline PacingCsvLogger pacingLogger;

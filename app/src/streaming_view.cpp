@@ -265,36 +265,9 @@ StreamingView::StreamingView(const Host& host, const AppInfo& app) : host(host),
 
     MoonlightInputManager::instance().reloadButtonMappingLayout();
 
-    static bool lMouseKeyGate = false;
-    static bool lMouseKeyUsed = false;
     addGestureRecognizer(new FingersGestureRecognizer([](){
                              return Settings::instance().get_keyboard_fingers();
                          }, [this] { addKeyboard(); }));
-
-    addGestureRecognizer(
-        new ClickGestureRecognizer(1, [](TapGestureStatus status) {
-            const auto& pointer = artemis::input::InputSettingsStore::instance().pointer();
-            if (!artemis::input::isTrackpadMode(pointer.mode) || !pointer.tapToClick) return;
-
-            if (status.state == brls::GestureState::END) {
-                Logger::debug("Left mouse click");
-                MoonlightInputManager::leftMouseClick();
-                lMouseKeyGate = true;
-                delay(200, [] { lMouseKeyGate = false; });
-            }
-        }));
-
-    addGestureRecognizer(
-        new ClickGestureRecognizer(2, [](TapGestureStatus status) {
-            const auto& pointer = artemis::input::InputSettingsStore::instance().pointer();
-            if (!artemis::input::isTrackpadMode(pointer.mode) ||
-                !pointer.twoFingerRightClick) return;
-
-            if (status.state == brls::GestureState::END) {
-                Logger::debug("Right mouse click");
-                MoonlightInputManager::rightMouseClick();
-            }
-        }));
 
     addGestureRecognizer(new PanGestureRecognizer(
         [this](PanGestureStatus status, Sound* sound) {
@@ -306,7 +279,7 @@ StreamingView::StreamingView(const Host& host, const AppInfo& app) : host(host),
                 overlayTriggered = false;
             }
 
-            // Open overlay by swipe from left screen corner
+            // Open overlay by swipe from left screen corner (touch-only setups)
             bool hasControllers = Application::getPlatform()->getInputManager()->getControllersConnectedCount() > 0;
             if (!Settings::instance().disable_overlay_swipe() && !hasControllers &&
                 !overlayTriggered && status.state == brls::GestureState::STAY &&
@@ -315,56 +288,11 @@ StreamingView::StreamingView(const Host& host, const AppInfo& app) : host(host),
                 auto overlay = new IngameOverlay(this);
                 Application::pushActivity(new Activity(overlay));
             }
-
-            if (!artemis::input::isTrackpadMode(
-                    artemis::input::InputSettingsStore::instance().pointer().mode)) return;
-
-            if (status.state == brls::GestureState::UNSURE && lMouseKeyGate) {
-                lMouseKeyGate = false;
-                lMouseKeyUsed = true;
-            } else if (status.state == brls::GestureState::START) {
-                if (lMouseKeyUsed) {
-//                    Logger::debug("Pressed key at {}", status.state);
-                    LiSendMouseButtonEvent(BUTTON_ACTION_PRESS,
-                                           BUTTON_MOUSE_LEFT);
-                }
-            } else if (status.state == brls::GestureState::STAY) {
-                brls::RawMouseState mouseState;
-                Application::getPlatform()->getInputManager()->updateMouseStates(&mouseState);
-                // Dirty hack to not update pan if mouse left button is pressed, because pan gesture recognizer will append its speed with raw mouse value
-                // Need to improve gesture recognizers to determine the input source and ignore it for mouse
-                if (!mouseState.leftButton) {
-                    MoonlightInputManager::instance().updateTouchScreenPanDelta(
-                            status);
-                }
-            } else if (lMouseKeyUsed) {
-//                Logger::debug("Release key at {}", status.state);
-                LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE,
-                                       BUTTON_MOUSE_LEFT);
-                lMouseKeyUsed = false;
-            }
         },
         PanAxis::ANY));
 
     scrollTouchRecognizer = new TwoFingerScrollGestureRecognizer(
-            [this](TwoFingerScrollState state) {
-                const auto& pointer = artemis::input::InputSettingsStore::instance().pointer();
-                if (!artemis::input::isTrackpadMode(pointer.mode)) return;
-
-                if (state.state == brls::GestureState::START)
-                    this->touchScrollCounter = 0;
-
-                int threshold = int(state.delta.y / 25);
-                if (threshold != this->touchScrollCounter) {
-                    Logger::debug("Scroll on: {}",
-                                  threshold - this->touchScrollCounter);
-                    int invert = (Settings::instance().swap_mouse_scroll() ? -1 : 1) *
-                                 (pointer.naturalScrolling ? -1 : 1);
-                    char scrollCount = threshold - this->touchScrollCounter;
-                    LiSendScrollEvent(scrollCount * invert * pointer.scrollSensitivity);
-                    this->touchScrollCounter = threshold;
-                }
-            });
+        [](TwoFingerScrollState) {});
     addGestureRecognizer(scrollTouchRecognizer);
 
     keysSubscription =
@@ -584,7 +512,8 @@ void StreamingView::draw(NVGcontext* vg, float x, float y, float width,
             s_telemetryActive = false;
         }
         if (handheld::pacingMetrics && !s_pacingLogActive) {
-            handheld::pacingLogger.start(Settings::instance().working_dir());
+            handheld::pacingLogger.start(Settings::instance().working_dir(),
+                                         session->address());
             s_pacingLogActive = true;
         } else if (!handheld::pacingMetrics && s_pacingLogActive) {
             handheld::pacingLogger.stop();
@@ -647,7 +576,8 @@ void StreamingView::draw(NVGcontext* vg, float x, float y, float width,
                 const auto pRow = fmt::format(
                     "{:.1f},{:.1f},{:.2f},{:.2f},{:.2f},{:.2f},{},{},"
                     "{},{},{},{},{:.2f},{:.2f},"
-                    "{:.2f},{:.2f},{:.2f},{},{:.1f},{:.1f},{},{},{:.1f}\n",
+                    "{:.2f},{:.2f},{:.2f},{},{:.1f},{:.1f},{},{},{:.1f},"
+                    "{:.2f},{:.2f},{}\n",
                     tSec, render.rendered_fps,
                     pSnap.dtP50, pSnap.dtP95, pSnap.dtP99, pSnap.dtMax,
                     pSnap.hitches22Sec, pSnap.hitchesTotal,
@@ -658,7 +588,8 @@ void StreamingView::draw(NVGcontext* vg, float x, float y, float width,
                     handheld::nvdecClockMHz,
                     video.current_queue_wait_ms, video.current_client_pipeline_ms,
                     holder.getFrameQueueSize(),
-                    video.network_dropped_frames, video.current_video_mbps);
+                    video.network_dropped_frames, video.current_video_mbps,
+                    netMs, decQMs, s_haveRtt ? s_rtt : 0u);
                 handheld::pacingLogger.logRow(pRow);
             }
 
@@ -995,6 +926,7 @@ void StreamingView::terminate(bool terminateApp) {
 #if defined(PLATFORM_SWITCH) && defined(BOREALIS_USE_DEKO3D)
     handheld::applyNvdecBoost(false);
     handheld::telemetry.stop();
+    handheld::pacingLogger.stop();
     Application::setSwapInterval(1);
 #endif
     if (loader)

@@ -227,19 +227,42 @@ void MoonlightInputManager::handleRumble(unsigned short controller,
     artemis::input::ControllerDiagnostics::instance().recordRumble(
         controller, lowFreqMotor, highFreqMotor, steadyNowMs());
 
-    float rumbleMultiplier = Settings::instance().get_rumble_force();
+#if defined(__SWITCH__) && defined(BOREALIS_USE_DEKO3D)
+    if (controller == 0) {
+        const uint64_t hdLast = m_hdRumbleLastMs.load(std::memory_order_acquire);
+        if (hdLast != 0 && (steadyNowMs() - hdLast) < 250) {
+            return;
+        }
+    }
+#endif
 
-    rumbleCache[controller].lowFreqMotor = lowFreqMotor * rumbleMultiplier;
-    rumbleCache[controller].highFreqMotor = highFreqMotor * rumbleMultiplier;
+    const float rumbleMultiplier =
+        std::clamp(Settings::instance().get_rumble_force(), 0.0f, 1.0f);
+    const auto scaledLow = static_cast<unsigned short>(std::clamp<long>(
+        std::lround(static_cast<double>(lowFreqMotor) * rumbleMultiplier), 0L,
+        65535L));
+    const auto scaledHigh = static_cast<unsigned short>(std::clamp<long>(
+        std::lround(static_cast<double>(highFreqMotor) * rumbleMultiplier), 0L,
+        65535L));
+
+    {
+        std::lock_guard<std::mutex> lock(m_rumbleMutex);
+        if (rumbleCacheValid[controller] &&
+            rumbleCache[controller].lowFreqMotor == scaledLow &&
+            rumbleCache[controller].highFreqMotor == scaledHigh) {
+            return;
+        }
+        rumbleCache[controller].lowFreqMotor = scaledLow;
+        rumbleCache[controller].highFreqMotor = scaledHigh;
+        rumbleCacheValid[controller] = true;
+    }
 
     brls::Application::getPlatform()->getInputManager()->sendRumble(
-        controller, 
-        rumbleCache[controller].lowFreqMotor,
-        rumbleCache[controller].highFreqMotor);
+        controller, scaledLow, scaledHigh);
 }
 
-void MoonlightInputManager::handleRumbleTriggers(uint16_t controllerNumber, 
-                                                  uint16_t leftTriggerMotor, 
+void MoonlightInputManager::handleRumbleTriggers(uint16_t controllerNumber,
+                                                  uint16_t leftTriggerMotor,
                                                   uint16_t rightTriggerMotor) {
     brls::Logger::debug("Rumble Trigger {} {}", leftTriggerMotor, rightTriggerMotor);
 
@@ -248,17 +271,27 @@ void MoonlightInputManager::handleRumbleTriggers(uint16_t controllerNumber,
         return;
     }
 
-    float rumbleMultiplier = Settings::instance().get_rumble_force();
+    const float rumbleMultiplier =
+        std::clamp(Settings::instance().get_rumble_force(), 0.0f, 1.0f);
+    const auto scaledLeft = static_cast<uint16_t>(std::clamp<long>(
+        std::lround(static_cast<double>(leftTriggerMotor) * rumbleMultiplier),
+        0L, 65535L));
+    const auto scaledRight = static_cast<uint16_t>(std::clamp<long>(
+        std::lround(static_cast<double>(rightTriggerMotor) * rumbleMultiplier),
+        0L, 65535L));
 
-    rumbleCache[controllerNumber].leftTriggerMotor = leftTriggerMotor * rumbleMultiplier;
-    rumbleCache[controllerNumber].rightTriggerMotor = rightTriggerMotor * rumbleMultiplier;
+    unsigned short low = 0;
+    unsigned short high = 0;
+    {
+        std::lock_guard<std::mutex> lock(m_rumbleMutex);
+        rumbleCache[controllerNumber].leftTriggerMotor = scaledLeft;
+        rumbleCache[controllerNumber].rightTriggerMotor = scaledRight;
+        low = rumbleCache[controllerNumber].lowFreqMotor;
+        high = rumbleCache[controllerNumber].highFreqMotor;
+    }
 
     brls::Application::getPlatform()->getInputManager()->sendRumble(
-        controllerNumber, 
-        rumbleCache[controllerNumber].lowFreqMotor,
-        rumbleCache[controllerNumber].highFreqMotor,
-        rumbleCache[controllerNumber].leftTriggerMotor,
-        rumbleCache[controllerNumber].rightTriggerMotor);
+        controllerNumber, low, high, scaledLeft, scaledRight);
 }
 
 void MoonlightInputManager::sampleDiagnostics() {
@@ -289,6 +322,7 @@ void MoonlightInputManager::sampleDiagnostics() {
 }
 
 void MoonlightInputManager::stopAllRumble() {
+    m_hdRumbleLastMs.store(0, std::memory_order_release);
     const int reportedControllers = brls::Application::getPlatform()
                                         ->getInputManager()
                                         ->getControllersConnectedCount();
@@ -297,14 +331,17 @@ void MoonlightInputManager::stopAllRumble() {
     for (int i = 0; i < controllersCount; i++) {
         brls::Application::getPlatform()->getInputManager()->sendRumble(i, 0, 0);
     }
-    for (auto& cached : rumbleCache) {
-        cached = {};
+    std::lock_guard<std::mutex> lock(m_rumbleMutex);
+    for (int i = 0; i < GAMEPADS_MAX; i++) {
+        rumbleCache[i] = {};
+        rumbleCacheValid[i] = false;
     }
 }
 
 void MoonlightInputManager::resetForNewSession() {
     m_fastPollActive.store(false, std::memory_order_release);
     m_fastPollControllers.store(0, std::memory_order_release);
+    m_hdRumbleLastMs.store(0, std::memory_order_release);
     std::lock_guard<std::mutex> lock(m_controllerMutex);
     // The manager outlives every stream, so anything remembered here is state
     // the new host has never been told about.
@@ -319,6 +356,8 @@ void MoonlightInputManager::resetForNewSession() {
         sentAt = 0;
     }
     lastMouseState = {};
+    touchPointer.reset();
+    touchPointer.lastPointerMode = -1;
     lastScrollSentAt = std::chrono::high_resolution_clock::now();
     desktopMouseRemainder = {0, 0};
     desktopScrollRemainder = {0, 0};
@@ -330,8 +369,12 @@ void MoonlightInputManager::resetForNewSession() {
     // Only forget the cached amplitudes here. Whether the motors are actually
     // pulsed at stream start stays governed by
     // ARTEMIS_CLEAR_RUMBLE_ON_STREAM_START in StreamingView.
-    for (auto& cached : rumbleCache) {
-        cached = {};
+    {
+        std::lock_guard<std::mutex> rlock(m_rumbleMutex);
+        for (int i = 0; i < GAMEPADS_MAX; i++) {
+            rumbleCache[i] = {};
+            rumbleCacheValid[i] = false;
+        }
     }
 }
 
@@ -378,7 +421,11 @@ void MoonlightInputManager::dropInput() {
     }
 
     // Drop touchscreen mouse state
-    LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE,BUTTON_MOUSE_LEFT);
+    touchPointer.reset();
+    lastMouseState = {};
+    LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_MOUSE_LEFT);
+    LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_MOUSE_RIGHT);
+    LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_MOUSE_MIDDLE);
 
     // Drop touchscreen state
     for (auto id: activeTouchIDs) {
@@ -639,6 +686,74 @@ void MoonlightInputManager::handleInput(bool ignoreTouch) {
 
     const auto pointer = artemis::input::InputSettingsStore::instance().pointer();
     const bool trackpadMode = artemis::input::isTrackpadMode(pointer.mode);
+    const bool absoluteMode = artemis::input::isAbsoluteMode(pointer.mode);
+    const uint64_t nowMs = steadyNowMs();
+
+    auto isStreamTouch = [](const brls::TouchState& t) {
+        if (!t.view)
+            return true;
+        if (dynamic_cast<StreamingView*>(t.view) != nullptr)
+            return true;
+        return t.view->hasParent() &&
+               dynamic_cast<StreamingView*>(t.view->getParent()) != nullptr;
+    };
+
+    auto sendTouchScroll = [&](float mdx, float mdy) {
+        const float dir =
+            (pointer.naturalScrolling ? 1.0f : -1.0f) *
+            (Settings::instance().swap_mouse_scroll() ? -1.0f : 1.0f);
+        constexpr float kUnitsPerPx = 6.5f; // ~18.5 px per 120-unit wheel notch
+        const float scale = kUnitsPerPx * pointer.scrollSensitivity;
+
+        touchPointer.scrollAccumAbs.x += std::fabs(mdx);
+        touchPointer.scrollAccumAbs.y += std::fabs(mdy);
+        if (touchPointer.scrollAxis == DesktopScrollAxis::None &&
+            (touchPointer.scrollAccumAbs.x >= 6.0f ||
+             touchPointer.scrollAccumAbs.y >= 6.0f)) {
+            touchPointer.scrollAxis =
+                (touchPointer.scrollAccumAbs.y >= touchPointer.scrollAccumAbs.x)
+                    ? DesktopScrollAxis::Vertical
+                    : DesktopScrollAxis::Horizontal;
+        }
+
+        if (touchPointer.scrollAxis == DesktopScrollAxis::Vertical ||
+            touchPointer.scrollAxis == DesktopScrollAxis::None) {
+            touchPointer.scrollRemainder.y += mdy * dir * scale;
+            const int v = std::clamp(
+                static_cast<int>(std::trunc(touchPointer.scrollRemainder.y)),
+                static_cast<int>(std::numeric_limits<short>::min()),
+                static_cast<int>(std::numeric_limits<short>::max()));
+            if (v != 0) {
+                touchPointer.scrollRemainder.y -= static_cast<float>(v);
+                LiSendHighResScrollEvent(static_cast<short>(v));
+            }
+        } else {
+            touchPointer.scrollRemainder.x += (-mdx) * dir * scale;
+            const int h = std::clamp(
+                static_cast<int>(std::trunc(touchPointer.scrollRemainder.x)),
+                static_cast<int>(std::numeric_limits<short>::min()),
+                static_cast<int>(std::numeric_limits<short>::max()));
+            if (h != 0) {
+                touchPointer.scrollRemainder.x -= static_cast<float>(h);
+                LiSendHighResHScrollEvent(static_cast<short>(h));
+            }
+        }
+    };
+
+    const int curModeInt = static_cast<int>(pointer.mode);
+    if (ignoreTouch || touchPointer.lastPointerMode != curModeInt) {
+        if (touchPointer.lastPointerMode ==
+                static_cast<int>(artemis::input::PointerMode::MultiTouch) &&
+            !activeTouchIDs.empty()) {
+            for (const auto& id : activeTouchIDs) {
+                LiSendTouchEvent(LI_TOUCH_EVENT_CANCEL, id.first, 0, 0, 0, 0, 0,
+                                 LI_ROT_UNKNOWN);
+            }
+            activeTouchIDs.clear();
+        }
+        touchPointer.reset();
+        touchPointer.lastPointerMode = curModeInt;
+    }
 
     // Controller mouse assist belongs to the touchpad modes. A physical mouse
     // remains independent and is handled below for every pointer mode.
@@ -647,6 +762,383 @@ void MoonlightInputManager::handleInput(bool ignoreTouch) {
     handleControllers(specialKey);
     m_fastPollActive.store(inputEnabled && !inputDropped && !specialKey,
                            std::memory_order_release);
+
+    // Process touch pointer modes BEFORE committing mouse button edges so
+    // absolute cursor placement precedes button press and drag state merges
+    // cleanly with physical mouse & controller assist buttons.
+    if (!ignoreTouch && trackpadMode) {
+        std::vector<brls::TouchState> live;
+        const auto& touches = brls::Application::currentTouchState;
+        live.reserve(touches.size());
+        for (const auto& t : touches) {
+            if (!isStreamTouch(t))
+                continue;
+            if (t.phase == TouchPhase::START || t.phase == TouchPhase::STAY) {
+                live.push_back(t);
+            }
+        }
+
+        const float tapThresh = std::clamp(pointer.dragThreshold, 4.0f, 24.0f);
+        const bool wasEmpty = touchPointer.active.empty();
+
+        if (!live.empty()) {
+            if (wasEmpty) {
+                touchPointer.starts.clear();
+                touchPointer.gestureStartMs = nowMs;
+                touchPointer.maxFingersInGesture = live.size();
+                touchPointer.movedBeyondTap = false;
+                touchPointer.movedBeyondJitter = false;
+                touchPointer.scrolling = false;
+                touchPointer.hasMidpoint = false;
+                touchPointer.scrollRemainder = {0, 0};
+                touchPointer.scrollAccumAbs = {0, 0};
+                touchPointer.scrollAxis = DesktopScrollAxis::None;
+                if (live.size() == 1) {
+                    touchPointer.primaryFingerId = live[0].fingerId;
+                    touchPointer.lastPrimaryPos = live[0].position;
+                    touchPointer.hasPrimary = true;
+
+                    // Double-tap-and-hold initiates native left-button drag
+                    // (and lifting without moving completes a native double-click).
+                    const float dtapDist = std::hypot(
+                        live[0].position.x - touchPointer.lastSingleTapPos.x,
+                        live[0].position.y - touchPointer.lastSingleTapPos.y);
+                    if (pointer.tapToClick &&
+                        touchPointer.lastSingleTapReleaseMs != 0 &&
+                        (nowMs - touchPointer.lastSingleTapReleaseMs) <= 280 &&
+                        dtapDist <= std::max(36.0f, tapThresh * 3.0f)) {
+                        touchPointer.dragActive = true;
+                        touchPointer.lastSingleTapReleaseMs = 0;
+                    }
+                }
+            }
+
+            touchPointer.active.clear();
+            for (const auto& t : live) {
+                touchPointer.active[t.fingerId] = t.position;
+                if (touchPointer.starts.find(t.fingerId) == touchPointer.starts.end()) {
+                    touchPointer.starts[t.fingerId] = t.position;
+                }
+            }
+
+            if (live.size() > touchPointer.maxFingersInGesture) {
+                touchPointer.maxFingersInGesture = live.size();
+                if (live.size() >= 2) {
+                    touchPointer.dragActive = false;
+                    touchPointer.hasPrimary = false;
+                    touchPointer.hasMidpoint = false;
+                }
+                if (live.size() >= 3) {
+                    touchPointer.scrolling = false;
+                }
+            }
+
+            if (live.size() == 1 && touchPointer.maxFingersInGesture == 1) {
+                const auto& t = live[0];
+                if (!touchPointer.hasPrimary ||
+                    touchPointer.primaryFingerId != t.fingerId) {
+                    touchPointer.primaryFingerId = t.fingerId;
+                    touchPointer.lastPrimaryPos = t.position;
+                    touchPointer.hasPrimary = true;
+                } else {
+                    const float dx = t.position.x - touchPointer.lastPrimaryPos.x;
+                    const float dy = t.position.y - touchPointer.lastPrimaryPos.y;
+                    touchPointer.lastPrimaryPos = t.position;
+
+                    const auto startIt = touchPointer.starts.find(t.fingerId);
+                    const float distFromStart = (startIt != touchPointer.starts.end())
+                        ? std::hypot(t.position.x - startIt->second.x,
+                                     t.position.y - startIt->second.y)
+                        : 0.0f;
+                    if (distFromStart > tapThresh)
+                        touchPointer.movedBeyondTap = true;
+                    if (distFromStart > 2.5f)
+                        touchPointer.movedBeyondJitter = true;
+
+                    if (touchPointer.movedBeyondJitter && (dx != 0.0f || dy != 0.0f)) {
+                        const float speed = std::hypot(dx, dy);
+                        const float baseScale =
+                            Settings::instance().mouse_speed_scale() * 1.35f;
+                        float accelGain = 1.0f;
+                        if (pointer.mode ==
+                            artemis::input::PointerMode::TrackpadNatural) {
+                            accelGain = (speed <= 2.5f)
+                                ? 0.85f
+                                : std::clamp(0.85f + 0.16f * (speed - 2.5f),
+                                             0.85f, 3.2f);
+                        }
+                        sendRelativeMouseMove({
+                            dx * baseScale * accelGain * pointer.sensitivityX,
+                            dy * baseScale * accelGain * pointer.sensitivityY});
+                    }
+                }
+            } else if (live.size() == 2 && touchPointer.maxFingersInGesture == 2) {
+                const brls::Point mid{
+                    0.5f * (live[0].position.x + live[1].position.x),
+                    0.5f * (live[0].position.y + live[1].position.y)};
+                if (!touchPointer.hasMidpoint) {
+                    touchPointer.lastMidpoint = mid;
+                    touchPointer.hasMidpoint = true;
+                } else {
+                    const float mdx = mid.x - touchPointer.lastMidpoint.x;
+                    const float mdy = mid.y - touchPointer.lastMidpoint.y;
+                    touchPointer.lastMidpoint = mid;
+
+                    float maxDisp = 0.0f;
+                    for (const auto& t : live) {
+                        const auto it = touchPointer.starts.find(t.fingerId);
+                        if (it != touchPointer.starts.end()) {
+                            maxDisp = std::max(
+                                maxDisp,
+                                std::hypot(t.position.x - it->second.x,
+                                           t.position.y - it->second.y));
+                        }
+                    }
+                    if (maxDisp > tapThresh) {
+                        touchPointer.movedBeyondTap = true;
+                        touchPointer.scrolling = true;
+                    }
+                    if (touchPointer.scrolling && (mdx != 0.0f || mdy != 0.0f)) {
+                        sendTouchScroll(mdx, mdy);
+                    }
+                }
+            }
+        } else if (!wasEmpty) {
+            const uint64_t durMs = nowMs - touchPointer.gestureStartMs;
+            const bool usedControllerAssist =
+                controller.buttons[brls::BUTTON_RT] ||
+                controller.buttons[brls::BUTTON_LT];
+            if (touchPointer.dragActive) {
+                touchPointer.dragActive = false;
+            } else if (!touchPointer.movedBeyondTap && !touchPointer.scrolling &&
+                       !usedControllerAssist) {
+                if (touchPointer.maxFingersInGesture == 1 && durMs <= 280 &&
+                    pointer.tapToClick) {
+                    if (Settings::instance().swap_mouse_keys())
+                        MoonlightInputManager::rightMouseClick();
+                    else
+                        MoonlightInputManager::leftMouseClick();
+                    touchPointer.lastSingleTapReleaseMs = nowMs;
+                    touchPointer.lastSingleTapPos = touchPointer.lastPrimaryPos;
+                } else if (touchPointer.maxFingersInGesture == 2 &&
+                           durMs <= 340 && pointer.twoFingerRightClick) {
+                    if (Settings::instance().swap_mouse_keys())
+                        MoonlightInputManager::leftMouseClick();
+                    else
+                        MoonlightInputManager::rightMouseClick();
+                    touchPointer.lastSingleTapReleaseMs = 0;
+                }
+            }
+            touchPointer.active.clear();
+            touchPointer.starts.clear();
+            touchPointer.hasPrimary = false;
+            touchPointer.hasMidpoint = false;
+            touchPointer.maxFingersInGesture = 0;
+            touchPointer.movedBeyondTap = false;
+            touchPointer.movedBeyondJitter = false;
+            touchPointer.scrolling = false;
+            touchPointer.scrollRemainder = {0, 0};
+            touchPointer.scrollAccumAbs = {0, 0};
+            touchPointer.scrollAxis = DesktopScrollAxis::None;
+        }
+        panStatus.reset();
+    } else if (!ignoreTouch &&
+               pointer.mode == artemis::input::PointerMode::MultiTouch) {
+        const auto& touches = brls::Application::currentTouchState;
+        for (size_t i = 0; i < touches.size(); ++i) {
+            const auto& touch = touches[i];
+            if (!isStreamTouch(touch))
+                continue;
+
+            uint8_t eventType = LI_TOUCH_EVENT_CANCEL;
+            float pressure = 0.0f;
+            float area = 0.0f;
+            switch (touch.phase) {
+                case TouchPhase::START:
+                    eventType = LI_TOUCH_EVENT_DOWN;
+                    pressure = 1.0f;
+                    area = 0.02f;
+                    activeTouchIDs[touch.fingerId] = true;
+                    break;
+                case TouchPhase::STAY:
+                    eventType = LI_TOUCH_EVENT_MOVE;
+                    pressure = 1.0f;
+                    area = 0.02f;
+                    activeTouchIDs[touch.fingerId] = true;
+                    break;
+                case TouchPhase::END:
+                    eventType = LI_TOUCH_EVENT_UP;
+                    activeTouchIDs.erase(touch.fingerId);
+                    break;
+                case TouchPhase::NONE:
+                    eventType = LI_TOUCH_EVENT_CANCEL;
+                    activeTouchIDs.erase(touch.fingerId);
+                    break;
+            }
+
+            const float cw = std::max(1.0f, static_cast<float>(Application::contentWidth));
+            const float ch = std::max(1.0f, static_cast<float>(Application::contentHeight));
+            const auto mapped =
+                artemis::video::DisplayCoordinateMapper::instance().localToStream(
+                    {touch.position.x / cw, touch.position.y / ch});
+            if (!mapped)
+                continue;
+            if (LiSendTouchEvent(eventType, touch.fingerId, mapped->x, mapped->y,
+                                 pressure, area, area, LI_ROT_UNKNOWN) ==
+                LI_ERR_UNSUPPORTED && i == 0) {
+                if (touch.phase != TouchPhase::NONE) {
+                    LiSendMousePositionEvent(
+                        static_cast<short>(std::lround(mapped->x * 32767.0f)),
+                        static_cast<short>(std::lround(mapped->y * 32767.0f)),
+                        32767, 32767);
+                }
+                if (touch.phase == TouchPhase::START) {
+                    touchPointer.absButtonDown = true;
+                    touchPointer.absButtonRight = false;
+                } else if (touch.phase == TouchPhase::END ||
+                           touch.phase == TouchPhase::NONE) {
+                    touchPointer.absButtonDown = false;
+                }
+            }
+        }
+    } else if (!ignoreTouch && absoluteMode) {
+        const float cw = std::max(1.0f, static_cast<float>(Application::contentWidth));
+        const float ch = std::max(1.0f, static_cast<float>(Application::contentHeight));
+        const float tapThresh = std::clamp(pointer.dragThreshold, 4.0f, 24.0f);
+        const bool swapped =
+            pointer.mode == artemis::input::PointerMode::AbsoluteSwapped;
+
+        std::vector<brls::TouchState> live;
+        const auto& touches = brls::Application::currentTouchState;
+        live.reserve(touches.size());
+        for (const auto& t : touches) {
+            if (!isStreamTouch(t))
+                continue;
+            const float nx = t.position.x / cw;
+            const float ny = t.position.y / ch;
+            if (nx < pointer.region.left || nx > pointer.region.right ||
+                ny < pointer.region.top || ny > pointer.region.bottom)
+                continue;
+            if (t.phase == TouchPhase::START || t.phase == TouchPhase::STAY) {
+                live.push_back(t);
+            }
+        }
+
+        const bool wasEmpty = touchPointer.active.empty();
+        if (!live.empty()) {
+            if (wasEmpty) {
+                touchPointer.starts.clear();
+                touchPointer.gestureStartMs = nowMs;
+                touchPointer.maxFingersInGesture = live.size();
+                touchPointer.movedBeyondTap = false;
+                touchPointer.scrolling = false;
+                touchPointer.hasMidpoint = false;
+                touchPointer.scrollRemainder = {0, 0};
+                touchPointer.scrollAccumAbs = {0, 0};
+                touchPointer.scrollAxis = DesktopScrollAxis::None;
+                if (live.size() == 1) {
+                    touchPointer.primaryFingerId = live[0].fingerId;
+                    touchPointer.hasPrimary = true;
+                }
+            }
+
+            touchPointer.active.clear();
+            for (const auto& t : live) {
+                touchPointer.active[t.fingerId] = t.position;
+                if (touchPointer.starts.find(t.fingerId) == touchPointer.starts.end()) {
+                    touchPointer.starts[t.fingerId] = t.position;
+                }
+            }
+
+            if (live.size() > touchPointer.maxFingersInGesture) {
+                touchPointer.maxFingersInGesture = live.size();
+                if (live.size() >= 2) {
+                    // Cancel single-finger hold cleanly when transitioning to
+                    // a 2-finger right-click or 2-finger scroll gesture.
+                    touchPointer.absButtonDown = false;
+                    touchPointer.hasPrimary = false;
+                    touchPointer.hasMidpoint = false;
+                }
+            }
+
+            if (live.size() == 1 && touchPointer.maxFingersInGesture == 1) {
+                const auto& t = live[0];
+                const auto mapped =
+                    artemis::video::DisplayCoordinateMapper::instance().localToStream(
+                        {t.position.x / cw, t.position.y / ch});
+                if (mapped) {
+                    LiSendMousePositionEvent(
+                        static_cast<short>(std::lround(mapped->x * 32767.0f)),
+                        static_cast<short>(std::lround(mapped->y * 32767.0f)),
+                        32767, 32767);
+                    if (pointer.tapToClick) {
+                        touchPointer.absButtonDown = true;
+                        touchPointer.absButtonRight = swapped;
+                    }
+                }
+            } else if (live.size() == 2 && touchPointer.maxFingersInGesture == 2) {
+                const brls::Point mid{
+                    0.5f * (live[0].position.x + live[1].position.x),
+                    0.5f * (live[0].position.y + live[1].position.y)};
+                if (!touchPointer.hasMidpoint) {
+                    touchPointer.lastMidpoint = mid;
+                    touchPointer.hasMidpoint = true;
+                    const auto mapped =
+                        artemis::video::DisplayCoordinateMapper::instance().localToStream(
+                            {mid.x / cw, mid.y / ch});
+                    if (mapped) {
+                        LiSendMousePositionEvent(
+                            static_cast<short>(std::lround(mapped->x * 32767.0f)),
+                            static_cast<short>(std::lround(mapped->y * 32767.0f)),
+                            32767, 32767);
+                    }
+                } else {
+                    const float mdx = mid.x - touchPointer.lastMidpoint.x;
+                    const float mdy = mid.y - touchPointer.lastMidpoint.y;
+                    touchPointer.lastMidpoint = mid;
+
+                    float maxDisp = 0.0f;
+                    for (const auto& t : live) {
+                        const auto it = touchPointer.starts.find(t.fingerId);
+                        if (it != touchPointer.starts.end()) {
+                            maxDisp = std::max(
+                                maxDisp,
+                                std::hypot(t.position.x - it->second.x,
+                                           t.position.y - it->second.y));
+                        }
+                    }
+                    if (maxDisp > tapThresh) {
+                        touchPointer.movedBeyondTap = true;
+                        touchPointer.scrolling = true;
+                    }
+                    if (touchPointer.scrolling && (mdx != 0.0f || mdy != 0.0f)) {
+                        sendTouchScroll(mdx, mdy);
+                    }
+                }
+            }
+        } else if (!wasEmpty) {
+            const uint64_t durMs = nowMs - touchPointer.gestureStartMs;
+            touchPointer.absButtonDown = false;
+            if (!touchPointer.movedBeyondTap && !touchPointer.scrolling &&
+                touchPointer.maxFingersInGesture == 2 && durMs <= 340 &&
+                pointer.twoFingerRightClick) {
+                if (swapped)
+                    MoonlightInputManager::leftMouseClick();
+                else
+                    MoonlightInputManager::rightMouseClick();
+            }
+            touchPointer.active.clear();
+            touchPointer.starts.clear();
+            touchPointer.hasPrimary = false;
+            touchPointer.hasMidpoint = false;
+            touchPointer.maxFingersInGesture = 0;
+            touchPointer.movedBeyondTap = false;
+            touchPointer.scrolling = false;
+            touchPointer.scrollRemainder = {0, 0};
+            touchPointer.scrollAccumAbs = {0, 0};
+            touchPointer.scrollAxis = DesktopScrollAxis::None;
+        }
+    }
 
     float stickScrolling = 0;
     if (specialKey) {
@@ -663,20 +1155,28 @@ void MoonlightInputManager::handleInput(bool ignoreTouch) {
         }
     }
 
+    const bool touchLeftHeld =
+        touchPointer.dragActive ||
+        (touchPointer.absButtonDown && !touchPointer.absButtonRight);
+    const bool touchRightHeld =
+        touchPointer.absButtonDown && touchPointer.absButtonRight;
+
     MouseStateS mouseState;
     if (trackpadMode) {
         mouseState = {
                 .scroll_y = stickScrolling,
-                .l_pressed = (specialKey && controller.buttons[brls::BUTTON_RT]) || mouse.leftButton,
+                .l_pressed = (specialKey && controller.buttons[brls::BUTTON_RT]) ||
+                             touchLeftHeld || mouse.leftButton,
                 .m_pressed = mouse.middleButton,
-                .r_pressed = (specialKey && controller.buttons[brls::BUTTON_LT]) || mouse.rightButton
+                .r_pressed = (specialKey && controller.buttons[brls::BUTTON_LT]) ||
+                             touchRightHeld || mouse.rightButton
         };
     } else {
         mouseState = {
                 .scroll_y = 0,
-                .l_pressed = mouse.leftButton,
+                .l_pressed = touchLeftHeld || mouse.leftButton,
                 .m_pressed = mouse.middleButton,
-                .r_pressed = mouse.rightButton
+                .r_pressed = touchRightHeld || mouse.rightButton
         };
     }
 
@@ -722,110 +1222,6 @@ void MoonlightInputManager::handleInput(bool ignoreTouch) {
         brls::Logger::info("Scroll sended: {}", mouseState.scroll_y);
         lastMouseState.scroll_y = mouseState.scroll_y;
         LiSendScrollEvent(mouseState.scroll_y > 0 ? 1 : -1);
-    }
-
-    if (trackpadMode) {
-        // Do not process touch events, useful if onscreen keyboard is presented
-        if (ignoreTouch) { return; }
-
-        if (panStatus.has_value()) {
-            const float legacyMultiplier = Settings::instance().mouse_speed_scale();
-            sendRelativeMouseMove({
-                -panStatus->delta.x * legacyMultiplier * pointer.sensitivityX,
-                -panStatus->delta.y * legacyMultiplier * pointer.sensitivityY});
-            panStatus.reset();
-        }
-    } else if (pointer.mode == artemis::input::PointerMode::MultiTouch) {
-        if (ignoreTouch) {
-            // Keep keyboard/controller path above; skip touch while OSK is open.
-        } else {
-        uint8_t eventType;
-
-        auto touches = brls::Application::currentTouchState;
-        for (int i = 0; i < touches.size(); i++) {
-            auto touch = touches[i];
-            if (touch.view && touch.view->hasParent() &&
-                dynamic_cast<StreamingView*>(touch.view->getParent()) == nullptr)
-                continue;
-
-            switch (touch.phase) {
-                case TouchPhase::START:
-                    eventType = LI_TOUCH_EVENT_DOWN;
-                    break;
-                case TouchPhase::STAY:
-                    eventType = LI_TOUCH_EVENT_MOVE;
-                    break;
-                case TouchPhase::END:
-                    eventType = LI_TOUCH_EVENT_UP;
-                    break;
-                case TouchPhase::NONE:
-                    eventType = LI_TOUCH_EVENT_CANCEL;
-                    break;
-            }
-
-            if (touch.phase != TouchPhase::NONE) {
-                activeTouchIDs.insert(std::pair(touch.fingerId, true));
-            } else {
-                activeTouchIDs.erase(touch.fingerId);
-            }
-
-            const auto mapped =
-                artemis::video::DisplayCoordinateMapper::instance().localToStream(
-                {touch.position.x / static_cast<float>(Application::contentWidth),
-                 touch.position.y / static_cast<float>(Application::contentHeight)});
-            if (!mapped)
-                continue;
-            if (LiSendTouchEvent(eventType, touch.fingerId, mapped->x, mapped->y,
-                                 0, 0, 0, LI_ROT_UNKNOWN) ==
-                LI_ERR_UNSUPPORTED && i == 0) {
-                // Fallback to move cursor and click if touch unsupported
-                if (touch.phase != TouchPhase::NONE) {
-                    LiSendMousePositionEvent(
-                        mapped->x * Application::contentWidth,
-                        mapped->y * Application::contentHeight,
-                        Application::contentWidth, Application::contentHeight);
-                }
-                if (touch.phase == TouchPhase::START) {
-                    LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_MOUSE_LEFT);
-                }
-                if (touch.phase == TouchPhase::END) {
-                    LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_MOUSE_LEFT);
-                }
-            }
-        }
-        }
-    } else if (artemis::input::isAbsoluteMode(pointer.mode) && !ignoreTouch) {
-        auto touches = brls::Application::currentTouchState;
-        for (const auto& touch : touches) {
-            if (touch.view && touch.view->hasParent() &&
-                dynamic_cast<StreamingView*>(touch.view->getParent()) == nullptr)
-                continue;
-
-            const float nx = touch.position.x / (float) Application::contentWidth;
-            const float ny = touch.position.y / (float) Application::contentHeight;
-            if (nx < pointer.region.left || nx > pointer.region.right ||
-                ny < pointer.region.top || ny > pointer.region.bottom)
-                continue;
-
-            if (touch.phase != TouchPhase::NONE) {
-                const auto mapped =
-                    artemis::video::DisplayCoordinateMapper::instance()
-                        .localToStream({nx, ny});
-                if (!mapped)
-                    continue;
-                LiSendMousePositionEvent(
-                    mapped->x * Application::contentWidth,
-                    mapped->y * Application::contentHeight,
-                    Application::contentWidth, Application::contentHeight);
-            }
-            const int button = pointer.mode == artemis::input::PointerMode::AbsoluteSwapped
-                                   ? BUTTON_MOUSE_RIGHT
-                                   : BUTTON_MOUSE_LEFT;
-            if (touch.phase == TouchPhase::START && pointer.tapToClick)
-                LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, button);
-            else if (touch.phase == TouchPhase::END && pointer.tapToClick)
-                LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, button);
-        }
     }
 }
 

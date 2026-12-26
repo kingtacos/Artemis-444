@@ -33,9 +33,14 @@ GestureState TwoFingerScrollGestureRecognizer::recognitionLoop(
             // we will still use UNSURE
             state = brls::GestureState::UNSURE;
 
-            Point start;
-            for (auto [key, value] : fingersStartPoints) {
-                start = start.lerp(value, 0.5f);
+            Point start{0.0f, 0.0f};
+            for (const auto& [key, value] : fingersStartPoints) {
+                start.x += value.x;
+                start.y += value.y;
+            }
+            if (!fingersStartPoints.empty()) {
+                start.x /= static_cast<float>(fingersStartPoints.size());
+                start.y /= static_cast<float>(fingersStartPoints.size());
             }
             startPoint = start;
 
@@ -51,10 +56,15 @@ GestureState TwoFingerScrollGestureRecognizer::recognitionLoop(
 
         if (fingers == 2) {
             state = brls::GestureState::STAY;
-            Point now;
+            Point now{0.0f, 0.0f};
             fingersCurrentPoints[touch.fingerId] = touch.position;
-            for (auto [key, value] : fingersCurrentPoints) {
-                now = now.lerp(value, 0.5f);
+            for (const auto& [key, value] : fingersCurrentPoints) {
+                now.x += value.x;
+                now.y += value.y;
+            }
+            if (!fingersCurrentPoints.empty()) {
+                now.x /= static_cast<float>(fingersCurrentPoints.size());
+                now.y /= static_cast<float>(fingersCurrentPoints.size());
             }
 
             event.fire({state, now - startPoint});

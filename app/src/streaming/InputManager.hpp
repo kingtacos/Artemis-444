@@ -90,7 +90,58 @@ class MoonlightInputManager : public Singleton<MoonlightInputManager> {
         Vertical,
     };
 
+    struct TouchPointerState {
+        std::map<uint32_t, brls::Point> starts;
+        std::map<uint32_t, brls::Point> active;
+        uint32_t primaryFingerId = 0;
+        bool hasPrimary = false;
+        brls::Point lastPrimaryPos = {0, 0};
+        brls::Point lastMidpoint = {0, 0};
+        bool hasMidpoint = false;
+        size_t maxFingersInGesture = 0;
+        bool movedBeyondTap = false;
+        bool movedBeyondJitter = false;
+        bool scrolling = false;
+        bool dragActive = false;
+        bool absButtonDown = false;
+        bool absButtonRight = false;
+        uint64_t gestureStartMs = 0;
+        uint64_t lastSingleTapReleaseMs = 0;
+        brls::Point lastSingleTapPos = {0, 0};
+        brls::Point scrollRemainder = {0, 0};
+        brls::Point scrollAccumAbs = {0, 0};
+        DesktopScrollAxis scrollAxis = DesktopScrollAxis::None;
+        int lastPointerMode = -1;
+
+        void reset() {
+            starts.clear();
+            active.clear();
+            primaryFingerId = 0;
+            hasPrimary = false;
+            lastPrimaryPos = {0, 0};
+            lastMidpoint = {0, 0};
+            hasMidpoint = false;
+            maxFingersInGesture = 0;
+            movedBeyondTap = false;
+            movedBeyondJitter = false;
+            scrolling = false;
+            dragActive = false;
+            absButtonDown = false;
+            absButtonRight = false;
+            gestureStartMs = 0;
+            lastSingleTapReleaseMs = 0;
+            lastSingleTapPos = {0, 0};
+            scrollRemainder = {0, 0};
+            scrollAccumAbs = {0, 0};
+            scrollAxis = DesktopScrollAxis::None;
+        }
+    };
+
+    TouchPointerState touchPointer;
+
+    std::mutex m_rumbleMutex;
     RumbleValues rumbleCache[GAMEPADS_MAX];
+    bool rumbleCacheValid[GAMEPADS_MAX] = {};
     GamepadState lastGamepadStates[GAMEPADS_MAX];
     artemis::input::BatteryReading lastBatteryReadings[GAMEPADS_MAX];
     uint64_t lastBatterySendMs[GAMEPADS_MAX] = {};
@@ -127,6 +178,7 @@ class MoonlightInputManager : public Singleton<MoonlightInputManager> {
     std::atomic<bool> m_fastPollActive{false};
     std::atomic<bool> m_fastPollStop{false};
     std::atomic<int> m_fastPollControllers{0};
+    std::atomic<uint64_t> m_hdRumbleLastMs{0};
     std::thread m_fastPollThread;
     void startFastPollThread();
     void fastPollLoop();

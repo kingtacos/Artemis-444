@@ -1,5 +1,10 @@
 #ifdef __SWITCH__
 #include <switch.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <cstring>
 #endif
 
 #include "InputManager.hpp"
@@ -115,11 +120,58 @@ void MoonlightInputManager::fastPollLoop() {
     uint32_t lastMotionHandleVal = 0;
     unsigned motionTickDivider = 0;
 
+    /* HDRM_UDP_RECEIVER */
+    HidVibrationDeviceHandle hdVibHandheld[2]{};
+    hidInitializeVibrationDevices(
+        hdVibHandheld, 2, HidNpadIdType_Handheld, HidNpadStyleTag_NpadHandheld);
+    HidVibrationDeviceHandle hdVibPad0[2]{};
+    s32 hdVibPad0Count = 0;
+    u32 hdVibPad0Style = 0;
+    const HidVibrationValue hdNeutral[2] = {
+        {0.0f, 160.0f, 0.0f, 320.0f},
+        {0.0f, 160.0f, 0.0f, 320.0f},
+    };
+    auto stopHdVib = [&]() {
+        hidSendVibrationValues(hdVibHandheld, hdNeutral, 2);
+        if (hdVibPad0Count > 0)
+            hidSendVibrationValues(hdVibPad0, hdNeutral, hdVibPad0Count);
+    };
+
+    int hdSock = socket(AF_INET, SOCK_DGRAM, 0);
+    if (hdSock >= 0) {
+        int reuse = 1;
+        setsockopt(hdSock, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+        int rcvbuf = 16384;
+        setsockopt(hdSock, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+        int flags = fcntl(hdSock, F_GETFL, 0);
+        if (flags >= 0)
+            fcntl(hdSock, F_SETFL, flags | O_NONBLOCK);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(48099);
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        if (bind(hdSock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+            close(hdSock);
+            hdSock = -1;
+        }
+    }
+    bool hdVibNonZero = false;
+    uint64_t hdLastRecvMs = 0;
+
     while (!m_fastPollStop.load(std::memory_order_acquire)) {
         if (!handheld::fastInput ||
             !m_fastPollActive.load(std::memory_order_acquire)) {
             lastMotionSample = 0;
             motionTickDivider = 0;
+            if (hdVibNonZero) {
+                stopHdVib();
+                hdVibNonZero = false;
+            }
+            m_hdRumbleLastMs.store(0, std::memory_order_release);
+            if (hdSock >= 0) {
+                uint8_t drain[64];
+                while (recvfrom(hdSock, drain, sizeof(drain), 0, nullptr, nullptr) > 0) {}
+            }
             svcSleepThread(16'000'000ULL);
             continue;
         }
@@ -347,7 +399,110 @@ void MoonlightInputManager::fastPollLoop() {
                 }
             }
         }
+        // Poll direct Switch HD Rumble UDP bridge (port 48099, 36-byte "HDRM" packet)
+        if (hdSock >= 0) {
+            struct {
+                char magic[4];
+                float v[2][4];
+            } pkt{}, latest{};
+            bool gotPkt = false;
+            for (;;) {
+                ssize_t r = recvfrom(hdSock, &pkt, sizeof(pkt), 0, nullptr, nullptr);
+                if (r != static_cast<ssize_t>(sizeof(pkt)))
+                    break;
+                if (std::memcmp(pkt.magic, "HDRM", 4) == 0) {
+                    latest = pkt;
+                    gotPkt = true;
+                }
+            }
+            const uint64_t nowMs = steadyNowMs();
+            if (gotPkt) {
+                const float force =
+                    std::clamp(Settings::instance().get_rumble_force(), 0.0f, 1.0f);
+                HidVibrationValue vals[2]{};
+                bool anyOn = false;
+                for (int s = 0; s < 2; ++s) {
+                    float al = std::isfinite(latest.v[s][0]) ? std::clamp(latest.v[s][0], 0.0f, 1.0f) * force : 0.0f;
+                    float fl = std::isfinite(latest.v[s][1]) ? std::clamp(latest.v[s][1], 40.0f, 1280.0f) : 160.0f;
+                    float ah = std::isfinite(latest.v[s][2]) ? std::clamp(latest.v[s][2], 0.0f, 1.0f) * force : 0.0f;
+                    float fh = std::isfinite(latest.v[s][3]) ? std::clamp(latest.v[s][3], 40.0f, 1280.0f) : 320.0f;
+                    if (al < 0.002f) { al = 0.0f; fl = 160.0f; }
+                    if (ah < 0.002f) { ah = 0.0f; fh = 320.0f; }
+                    vals[s].amp_low = al;
+                    vals[s].freq_low = fl;
+                    vals[s].amp_high = ah;
+                    vals[s].freq_high = fh;
+                    if (al > 0.0f || ah > 0.0f)
+                        anyOn = true;
+                }
+
+                if (hasHandheld) {
+                    hidSendVibrationValues(hdVibHandheld, vals, 2);
+                } else {
+                    const u32 st = pads[0].style_set;
+                    if (st != hdVibPad0Style) {
+                        hdVibPad0Style = st;
+                        HidNpadStyleTag tag = HidNpadStyleTag_NpadJoyDual;
+                        s32 cnt = 2;
+                        if (st & HidNpadStyleTag_NpadFullKey) {
+                            tag = HidNpadStyleTag_NpadFullKey;
+                            cnt = 2;
+                        } else if (st & HidNpadStyleTag_NpadJoyDual) {
+                            tag = HidNpadStyleTag_NpadJoyDual;
+                            cnt = 2;
+                        } else if (st & HidNpadStyleTag_NpadJoyLeft) {
+                            tag = HidNpadStyleTag_NpadJoyLeft;
+                            cnt = 1;
+                        } else if (st & HidNpadStyleTag_NpadJoyRight) {
+                            tag = HidNpadStyleTag_NpadJoyRight;
+                            cnt = 1;
+                        } else {
+                            cnt = 0;
+                        }
+                        if (cnt > 0 &&
+                            R_FAILED(hidInitializeVibrationDevices(hdVibPad0, cnt, HidNpadIdType_No1, tag)) &&
+                            cnt == 2) {
+                            cnt = 1;
+                            if (R_FAILED(hidInitializeVibrationDevices(hdVibPad0, cnt, HidNpadIdType_No1, tag)))
+                                cnt = 0;
+                        }
+                        hdVibPad0Count = cnt;
+                    }
+                    if (hdVibPad0Count == 2) {
+                        hidSendVibrationValues(hdVibPad0, vals, 2);
+                    } else if (hdVibPad0Count == 1) {
+                        HidVibrationValue merged{};
+                        if (vals[0].amp_low >= vals[1].amp_low) {
+                            merged.amp_low = vals[0].amp_low;
+                            merged.freq_low = vals[0].freq_low;
+                        } else {
+                            merged.amp_low = vals[1].amp_low;
+                            merged.freq_low = vals[1].freq_low;
+                        }
+                        if (vals[0].amp_high >= vals[1].amp_high) {
+                            merged.amp_high = vals[0].amp_high;
+                            merged.freq_high = vals[0].freq_high;
+                        } else {
+                            merged.amp_high = vals[1].amp_high;
+                            merged.freq_high = vals[1].freq_high;
+                        }
+                        hidSendVibrationValues(hdVibPad0, &merged, 1);
+                    }
+                }
+                hdLastRecvMs = nowMs;
+                hdVibNonZero = anyOn;
+                m_hdRumbleLastMs.store(nowMs, std::memory_order_release);
+            } else if (hdVibNonZero && (nowMs - hdLastRecvMs) >= 200) {
+                stopHdVib();
+                hdVibNonZero = false;
+            }
+        }
     }
+
+    stopHdVib();
+    if (hdSock >= 0)
+        close(hdSock);
+    m_hdRumbleLastMs.store(0, std::memory_order_release);
 
     for (auto& h : motionHandles)
         hidStopSixAxisSensor(h);
