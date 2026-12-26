@@ -28,8 +28,8 @@ Client-side Switch input, audio, frame-pacing, and Wi-Fi patch release built on 
 - Unified touch/trackpad pointer, tap, drag, and scroll handling into `TouchPointerState` inside `InputManager`, replacing fragmented legacy gesture callbacks in `streaming_view.cpp`.
 - Fixed two-finger scroll midpoint computation in `two_finger_scroll_recognizer.cpp` to compute the true arithmetic average of active finger positions instead of iterative `lerp(..., 0.5f)` from `(0, 0)`.
 
-### 5. Updated HOS 22.1.0 `wlan_lowlatency` IPS Patch (`switch-extras/`, `docs/HOST_AND_SWITCH_SETUP.md`)
-- Updated `CB93DC8123432C1C14269C6817B2F29CE4008525.ips` (`29 B → 49 B`, 4 hunks, `SHA-256: 749187980c8ee107f1d5ec79b88b60db62de6fbab010e176b29d4317f1df94f2`).
+### 5. Switch OS Networking Patches Split Into Standalone Repo
+- Moved the HOS 22.1.0 `bsd_lowlatency` and updated 49-byte `wlan_lowlatency` (`PM_OFF` + preserved BCM4356 `ldpc_cap`) ExeFS IPS patches and 80 MHz `system_settings.ini.example` out of `Artemis-444` into **[kingtacos/switch-lowlatency-net](https://github.com/kingtacos/switch-lowlatency-net)** and updated setup documentation to reference it as an installation step.
 
 ---
 

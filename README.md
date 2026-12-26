@@ -23,7 +23,7 @@ Drop-in client update on top of `v1.2.0`'s `Tri2Y + S-Chroma` wire format (**no 
 - **Low-Latency `AudrenAudioRenderer` Rewrite:** Replaced Switch audio output with an 8-slot wavebuf ring, wrap-safe 32-bit backlog tracking, preroll cushion on startup/underrun, non-blocking backlog drop cap (no `audrenWaitFrame()` stalls), and clean `stop()` handling.
 - **Frame-Pacing Backlog Recovery & Live UDP Telemetry:** Added sustained-backlog drain (`switchBacklogScore`) and 2.5 ms jitter-margin hysteresis phase-lock snap (`switchPhaseSnapStreak`) in `AVFrameHolder`, plus live UDP `:48099` streaming and `net_ms,decq_ms,rtt_ms` columns in `PacingCsvLogger`.
 - **Unified Touch Pointer & Two-Finger Scroll Fix:** Consolidated touch/trackpad pointer and scroll handling into `TouchPointerState` inside `InputManager` and fixed two-finger midpoint averaging in `two_finger_scroll_recognizer.cpp`.
-- **Updated HOS 22.1.0 `wlan_lowlatency` IPS Patch:** Updated `CB93DC8123432C1C14269C6817B2F29CE4008525.ips` (`29 B → 49 B`, 4 hunks).
+- **Switch OS Networking Patches Split Out:** Moved the HOS 22.1.0 `bsd_lowlatency` and updated 49-byte `wlan_lowlatency` (`PM_OFF` + preserved `ldpc_cap`) ExeFS IPS patches and 80 MHz Wi-Fi config into a standalone repo: **[kingtacos/switch-lowlatency-net](https://github.com/kingtacos/switch-lowlatency-net)** (no longer bundled in `Artemis-444`).
 
 ---
 
@@ -62,7 +62,7 @@ Nintendo Switch's Tegra X1 NVDEC hardware decoder **only decodes `4:2:0` video**
    - Borealis double-buffered swapchain, VSync-anchored JIT empty-queue wait, `frames_queue_size = 2`, Core 0 `0x28` render priority, **500 Hz priority controller polling**, **100 Hz handheld gyro**, and **Joy-Con anti-deadzone**.
    - Fixes upstream NVDEC/nvMap teardown race (clean exit, no orange-screen crash) and `VideoDecoderThread` self-deadlock on decode errors.
 3. **High-Bitrate Switch Wi-Fi (`140–200 Mbps`, `0%` drops):**
-   - Raises Switch `bsd:u` UDP RX/TX buffers (`512 KB` / `64 KB`) and pairs with optional HOS 22.1.0 `bsdsockets` (`net.isr.defaultqlimit = 1024` + packed-batch UDP `recv` IPC) and `wlan` (`WLC_SET_PM = 0`) ExeFS IPS patches.
+   - Raises Switch `bsd:u` UDP RX/TX buffers (`512 KB` / `64 KB`) and pairs with **[kingtacos/switch-lowlatency-net](https://github.com/kingtacos/switch-lowlatency-net)** (optional standalone HOS 22.1.0 `bsdsockets` & `wlan` ExeFS IPS patches + 80 MHz Wi-Fi unlock).
 4. **Whisper-Quiet Thermal Efficiency:**
    - Closed-loop **NVDEC Dynamic Frequency Scaling (DFS)** tuned to the Tegra X1 Mariko **`537.6–716.8 MHz` efficiency knee** (avoiding the `979 MHz` `VDD_CORE` voltage/heat cliff that spins up the fan).
    - Validated Mariko handheld `sys-clk` preset (`918 MHz CPU / 153 MHz GPU / 1331 MHz MEM`) runs `1440p60` `4:4:4` with `0` frame drops and stock-quiet fan acoustics.
@@ -136,11 +136,14 @@ Captured straight off live Nintendo Switch (Mariko LCD, `918 / 153 / 1331 MHz`, 
    - Revert anytime with `-Mode off`.
 2. Merge [`host-sunshine/sunshine.conf.example`](host-sunshine/sunshine.conf.example) into `C:\Program Files\Sunshine\config\sunshine.conf` (`nvenc_preset = 7`, `nvenc_twopass = full_res`, `nvenc_spatial_aq = disabled`, `fec_percentage = 5`, `nvenc_vbv_increase = 150`).
 
-### 3. Optional Switch OS & Thermal Tuning (Highly Recommended for `140–200 Mbps`)
-See **[docs/HOST_AND_SWITCH_SETUP.md](docs/HOST_AND_SWITCH_SETUP.md)** for drop-in files under [`switch-extras/`](switch-extras/):
-- **HOS 22.1.0 ExeFS IPS patches:** `bsd_lowlatency` (`net.isr.defaultqlimit = 1024` + packed-batch UDP recv) & `wlan_lowlatency` (`WLC_SET_PM = 0` while awake)
-- **80 MHz Wi-Fi unlock** (`/atmosphere/config/system_settings.ini`) + **MTU = 1500**
-- **Quiet Mariko `sys-clk` profile:** `918 MHz CPU / 153 MHz GPU / 1331 MHz MEM`
+### 3. Install Switch OS Networking Patches (Recommended for `140–200 Mbps`)
+The HOS 22.1.0 ExeFS IPS patches and 80 MHz Wi-Fi config are maintained separately in **[kingtacos/switch-lowlatency-net](https://github.com/kingtacos/switch-lowlatency-net)** (not bundled in `Artemis-444`):
+1. Download the latest release zip from **[kingtacos/switch-lowlatency-net/releases](https://github.com/kingtacos/switch-lowlatency-net/releases)** and extract `atmosphere/` to your Switch SD card (`bsd_lowlatency` + `wlan_lowlatency` IPS patches and optional 80 MHz `system_settings.ini`).
+2. Set your Switch 5 GHz Wi-Fi **MTU = `1500`** in System Settings and reboot into Atmosphère.
+
+### 4. Optional Quiet-Fan Mariko `sys-clk` Profile
+- Merge [`switch-extras/config/sys-clk/config.ini.example`](switch-extras/config/sys-clk/config.ini.example) into `/config/sys-clk/config.ini` (`918 MHz CPU / 153 MHz GPU / 1331 MHz MEM`).
+- See **[docs/HOST_AND_SWITCH_SETUP.md](docs/HOST_AND_SWITCH_SETUP.md)** for full details.
 
 ---
 

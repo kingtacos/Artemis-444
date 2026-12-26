@@ -75,29 +75,24 @@ In the **In-Game Overlay → Options → Artemis Settings**:
 
 ---
 
-## 3. Switch OS Wi-Fi & `bsdsockets` Tuning (For `140–200 Mbps` Zero-Drop Wi-Fi)
+## 3. Switch OS Wi-Fi & `bsdsockets` Patches (For `140–200 Mbps` Zero-Drop Wi-Fi)
 
-### A. Set MTU = 1500
+The HOS `22.1.0` ExeFS IPS patches (`bsd_lowlatency` and `wlan_lowlatency`) and the 80 MHz `system_settings.ini` config are maintained in a separate repository — **[kingtacos/switch-lowlatency-net](https://github.com/kingtacos/switch-lowlatency-net)** — and are **not bundled** with `Artemis-444`.
+
+### Step A: Install `switch-lowlatency-net` (HOS `22.1.0` + Atmosphère)
+1. Download the latest release zip from **[kingtacos/switch-lowlatency-net/releases](https://github.com/kingtacos/switch-lowlatency-net/releases)**.
+2. Copy the ExeFS IPS patch folders onto your Switch SD card:
+   - `/atmosphere/exefs_patches/bsd_lowlatency/82E8F5E56B40BA17D4373EAEA0A85303126661A2.ips` — raises FreeBSD `net.isr.defaultqlimit` (`256 → 1024`) and adds the packed-batch UDP `recv` IPC fast path automatically detected by Artemis-444.
+   - `/atmosphere/exefs_patches/wlan_lowlatency/CB93DC8123432C1C14269C6817B2F29CE4008525.ips` — disables Wi-Fi power-save while awake (`PM_OFF`) and preserves BCM4356 LDPC FEC (`ldpc_cap`).
+3. *(Optional, for non-OLED Switches)* Merge `atmosphere/config/system_settings.ini.example` from `switch-lowlatency-net` into `/atmosphere/config/system_settings.ini` to unlock 80 MHz 802.11ac PHY:
+   ```ini
+   [wlan_config]
+   force_enable_80mhz_support = u8!0x1
+   ```
+4. **Reboot** into Atmosphère. (See `switch-lowlatency-net`'s README for SHA-256 checksums, `batch_recv.s` assembly source, and rollback instructions.)
+
+### Step B: Set MTU = 1500
 In Switch **System Settings → Internet → Internet Settings → [Your 5 GHz Wi-Fi] → Change Settings → MTU**, change from `1400` to **`1500`**.
-
-### B. Unlock 80 MHz 802.11ac PHY (Atmosphère)
-Merge [`switch-extras/atmosphere/config/system_settings.ini.example`](../switch-extras/atmosphere/config/system_settings.ini.example) into `/atmosphere/config/system_settings.ini`:
-```ini
-[wlan_config]
-force_enable_80mhz_support = u8!0x1
-```
-
-### C. Optional HOS 22.1.0 ExeFS IPS Patches (`switch-extras/atmosphere/exefs_patches/`)
-> **Warning:** ExeFS IPS patches are **strictly tied to the exact HOS firmware Build ID** (here, **HOS 22.1.0**). Atmosphère ignores IPS files whose Build ID does not match your firmware, so they are safe to remove or leave if you update HOS, and will only activate on matching `bsdsockets`/`wlan` Build IDs.
-
-Copy the folders under `switch-extras/atmosphere/exefs_patches/` to `/atmosphere/exefs_patches/` on your SD card and reboot:
-1. **`bsd_lowlatency/82E8F5E56B40BA17D4373EAEA0A85303126661A2.ips`** (`SHA-256: 73e51a05e55c08efc959c34fdf045f5fa056ed9e26c34bb66db00ff92b045759`)
-   - Raises FreeBSD `net.isr.defaultqlimit` from `256 → 1024` (prevents UDP drop storms above ~35–40 Mbps).
-   - Adds a packed-batch UDP `recv` IPC fast path automatically detected by Artemis-444.
-2. **`wlan_lowlatency/CB93DC8123432C1C14269C6817B2F29CE4008525.ips`** (`SHA-256: 749187980c8ee107f1d5ec79b88b60db62de6fbab010e176b29d4317f1df94f2`)
-   - Forces `WLC_SET_PM = 0` while awake, eliminating 10–100 ms Wi-Fi power-save beacon jitter spikes.
-
-To revert, simply delete those two folders under `/atmosphere/exefs_patches/` and reboot.
 
 ---
 
