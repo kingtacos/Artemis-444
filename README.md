@@ -15,6 +15,18 @@ Forked from [Artemis-Switch v1.5.5](https://github.com/antoinebou12/Artemis-Swit
 
 ---
 
+## What's New in `v1.3.0`
+
+Drop-in client update on top of `v1.2.0`'s `Tri2Y + S-Chroma` wire format (**no host Sunshine shader changes required** if already on `v1.2.0`):
+
+- **Switch HD Rumble & Borealis Vibration Overhaul:** Added `patches/borealis-switch-hd-rumble.patch` (thread-safe vibration handles, accurate device counts, handheld routing, clean teardown), a direct UDP `:48099` (`HDRM`) HD Rumble bridge inside `fastPollLoop()`, deduped standard rumble caching, and `std::lround` clamping for `rumble_force`.
+- **Low-Latency `AudrenAudioRenderer` Rewrite:** Replaced Switch audio output with an 8-slot wavebuf ring, wrap-safe 32-bit backlog tracking, preroll cushion on startup/underrun, non-blocking backlog drop cap (no `audrenWaitFrame()` stalls), and clean `stop()` handling.
+- **Frame-Pacing Backlog Recovery & Live UDP Telemetry:** Added sustained-backlog drain (`switchBacklogScore`) and 2.5 ms jitter-margin hysteresis phase-lock snap (`switchPhaseSnapStreak`) in `AVFrameHolder`, plus live UDP `:48099` streaming and `net_ms,decq_ms,rtt_ms` columns in `PacingCsvLogger`.
+- **Unified Touch Pointer & Two-Finger Scroll Fix:** Consolidated touch/trackpad pointer and scroll handling into `TouchPointerState` inside `InputManager` and fixed two-finger midpoint averaging in `two_finger_scroll_recognizer.cpp`.
+- **Updated HOS 22.1.0 `wlan_lowlatency` IPS Patch:** Updated `CB93DC8123432C1C14269C6817B2F29CE4008525.ips` (`29 B → 49 B`, 4 hunks).
+
+---
+
 ## What's New in `v1.2.0`
 
 `v1.2.0` is a major visual, input, and frame-pacing overhaul validated against a **5-scene deterministic `1440p60` moving-game `ColorVideoVDP` suite** (`20 cm` close-hold 0-lux viewing) and **live Switch `pacing.csv` hardware telemetry**:

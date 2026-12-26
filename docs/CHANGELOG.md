@@ -4,6 +4,35 @@ Full catalog of all changes compared to upstream **[Artemis-Switch v1.5.5](https
 
 ---
 
+## v1.3.0 — Switch HD Rumble Overhaul, Low-Latency `AudrenAudioRenderer` Rewrite, Pacing Backlog Recovery, Unified Touch Pointer & Updated `wlan_lowlatency` IPS
+
+Client-side Switch input, audio, frame-pacing, and Wi-Fi patch release built on top of `v1.2.0`'s `Tri2Y + S-Chroma` wire format (**no host-side Sunshine shader changes required** when upgrading from `v1.2.0`).
+
+### 1. Switch HD Rumble & Borealis Vibration Overhaul
+- **Borealis Switch Vibration Patch (`patches/borealis-switch-hd-rumble.patch`, `CMakeLists.txt`):**
+  - Added mutex-protected vibration handling, accurate per-controller vibration device counts, atomic handheld-active tracking, and clean zeroing on teardown.
+- **Direct Switch HD Rumble UDP Bridge & Rumble Cache (`InputManager.hpp/.cpp`, `InputManagerLegacy.inc`, `Settings.hpp`):**
+  - Added non-blocking UDP receiver on port `48099` (`36`-byte `HDRM` packet) inside `fastPollLoop()` to drive Switch `HidVibrationValue` actuators directly with 250 ms arbitration over standard fallback rumble.
+  - Added mutex-protected deduplication cache for standard rumble updates and fixed `set_rumble_force()` rounding/clamping (`std::lround` + `std::clamp(..., 0, 100)`).
+
+### 2. Low-Latency `AudrenAudioRenderer` Rewrite (`app/src/streaming/audio/AudrenAudioRenderer.hpp/.cpp`)
+- Rewrote Switch `audren` audio playback around an 8-slot wavebuf ring (`kBufferCount = 8`) with wrap-safe 32-bit `m_submitted_frames - played_frames` backlog tracking.
+- Added startup/post-underrun pause-and-preroll cushion, a non-blocking backlog cap (drops excess frames cleanly instead of stalling on `audrenWaitFrame()`), and an explicit `stop()` lifecycle.
+
+### 3. Frame-Pacing Backlog Recovery & Live UDP Telemetry (`AVFrameHolder.hpp/.cpp`, `HandheldFilter.hpp`, `streaming_view.cpp`)
+- Added a ~0.5 s leaky-bucket sustained-backlog drain (`switchBacklogScore`) to shed a stale frame after prolonged Wi-Fi jitter bursts while preserving the 2-frame cushion for brief spikes.
+- Added a 2.5 ms jitter-margin hysteresis phase-lock snap (`switchPhaseSnapStreak`) to re-lock into `q_ms = 0` Late-Latch timing without dropping the current frame if the next frame doesn't arrive in time.
+- Extended `PacingCsvLogger` with live UDP streaming to host (`:48099`), added `net_ms,decq_ms,rtt_ms` columns, and ensured `pacingLogger.stop()` runs cleanly on teardown.
+
+### 4. Unified Touch Pointer & Two-Finger Scroll Fix (`InputManager.hpp`, `InputManagerLegacy.inc`, `streaming_view.cpp`, `two_finger_scroll_recognizer.cpp`)
+- Unified touch/trackpad pointer, tap, drag, and scroll handling into `TouchPointerState` inside `InputManager`, replacing fragmented legacy gesture callbacks in `streaming_view.cpp`.
+- Fixed two-finger scroll midpoint computation in `two_finger_scroll_recognizer.cpp` to compute the true arithmetic average of active finger positions instead of iterative `lerp(..., 0.5f)` from `(0, 0)`.
+
+### 5. Updated HOS 22.1.0 `wlan_lowlatency` IPS Patch (`switch-extras/`, `docs/HOST_AND_SWITCH_SETUP.md`)
+- Updated `CB93DC8123432C1C14269C6817B2F29CE4008525.ips` (`29 B → 49 B`, 4 hunks, `SHA-256: 749187980c8ee107f1d5ec79b88b60db62de6fbab010e176b29d4317f1df94f2`).
+
+---
+
 ## v1.2.0 — `Tri2Y + S-Chroma` 4:4:4 Pipeline, Zero-Shimmer RCAS, 100 Hz Handheld Gyro, Joy-Con Anti-Deadzone & Zero-Hitch Frame Pacing
 
 Major visual, input, and frame-pacing release replacing `v1.1.x`'s 6-plane `SqrtRGB Tri4Y/3C` wire format with a cleaner **4-plane `sRGB → BT.709 Tri2Y + S-Chroma` (`Flat U/V = 0.5`)** container that supports both **10-bit HEVC Main10** and **8-bit H.264**, paired with a ground-up Switch controls and frame-pacing overhaul.
